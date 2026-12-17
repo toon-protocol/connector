@@ -25,8 +25,9 @@ use connector_domain::x402::X402BatchSettlementTerms;
 use connector_domain::VoucherSignerFact;
 use connector_domain::{Fulfill, JournalEntry, Network, Reject};
 use connector_runtime::{
-    ClaimBookKind, ClaimDirection, ClaimView, InMemoryJournal, InMemorySettlementNetwork, Journal,
-    JournalError, OutboundChannels, SettlementNetwork, SettlementNetworks,
+    ClaimBookKind, ClaimDirection, ClaimStore, ClaimStoreJournal, ClaimView, InMemoryClaimStore,
+    InMemoryJournal, InMemorySettlementNetwork, Journal, JournalError, OutboundChannels,
+    SettlementNetwork, SettlementNetworks,
 };
 use connector_settlement::batch::{
     BatchSettlementBackend, BatchSettlementPayer, HeldVouchers, InMemoryBatchChain,
@@ -682,4 +683,176 @@ key_file = "{key_file}"
         .expect("the body");
     assert!(Fulfill::decode(&body).is_ok(), "the packet is delivered");
     assert_eq!(recorded.lock().unwrap().len(), 1, "the app got the write");
+}
+
+// -- The claim store (issue #1757, ADR 0091) --
+
+/// `config` connected and assembled over `networks`, with an empty disk --
+/// an in-memory client-edge journal, gone with the node -- whose claims are
+/// saved to `store`, and a channel landed once it holds more than `cap`
+/// above what is landed.
+async fn assemble_on_an_empty_disk(
+    config: &Config,
+    networks: SettlementNetworks,
+    store: &Arc<InMemoryClaimStore>,
+    cap: u128,
+) -> connector_cli::Runtime {
+    let mut parts = connector_cli::connect(config).await.expect("connect");
+    parts.settlement_networks = networks;
+    let journal = Arc::new(
+        ClaimStoreJournal::open(
+            Arc::new(InMemoryJournal::new()),
+            Arc::clone(store) as Arc<dyn ClaimStore>,
+        )
+        .await
+        .expect("the store answers"),
+    );
+    parts.journals.client_edge = Arc::clone(&journal) as Arc<dyn Journal>;
+    parts.claim_store = Some(connector_cli::ClaimStoreParts {
+        journal,
+        settle_cap: cap,
+    });
+    connector_cli::assemble(parts).await.expect("assemble")
+}
+
+/// Wait up to ten seconds for `done` to hold.
+async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("{what} never happened");
+}
+
+/// What the chain has landed on the client's Base Sepolia channel.
+async fn landed(chain: &InMemorySettlementNetwork) -> u128 {
+    let channel = evm_batch_channel_id(&BatchSettlementDomain::x402(BASE_SEPOLIA), &evm_config());
+    chain
+        .settlement()
+        .channel_state(&connector_settlement::ChannelId(format!(
+            "0x{}",
+            hex::encode(channel)
+        )))
+        .await
+        .expect("the channel")
+        .landed
+}
+
+/// The cumulative amount of the last claim `store` was sent.
+fn stored_cumulative(store: &InMemoryClaimStore) -> Option<u128> {
+    store.attempts().last().map(|claim| claim.cumulative)
+}
+
+/// AC (#1757): a connector killed mid-channel, and another started on an
+/// empty disk against the same claim store, settles the full cumulative
+/// amount -- the dead one's claims included -- and does not take a voucher
+/// the dead one was already paid with.
+#[tokio::test]
+async fn a_connector_on_an_empty_disk_settles_what_a_dead_one_was_paid() {
+    let (app_addr, recorded) = spawn_recording_app().await;
+    let node_config = node_config(&app_addr);
+    let chain = Arc::new(InMemorySettlementNetwork::fresh(Network::Eip155(
+        BASE_SEPOLIA,
+    )));
+    chain.open_evm(&evm_config(), 1_000_000);
+    let networks = || {
+        SettlementNetworks::new()
+            .with(Arc::clone(&chain) as Arc<dyn SettlementNetwork>)
+            .expect("one network")
+    };
+    let store = Arc::new(InMemoryClaimStore::new());
+    let cap = u128::from(2 * PRICE + PRICE / 2);
+
+    let dead = assemble_on_an_empty_disk(&node_config.config, networks(), &store, cap).await;
+    for amount in [PRICE, 2 * PRICE] {
+        assert!(matches!(
+            pay(&dead, &evm_voucher(BASE_SEPOLIA, amount)).await,
+            Outcome::Fulfilled
+        ));
+    }
+    eventually("the dead node's latest claim is saved", || {
+        stored_cumulative(&store) == Some(u128::from(2 * PRICE))
+    })
+    .await;
+    drop(dead);
+    assert_eq!(landed(&chain).await, 0, "under the cap, nothing was landed");
+
+    let fresh = assemble_on_an_empty_disk(&node_config.config, networks(), &store, cap).await;
+    let Outcome::Rejected(_) = pay(&fresh, &evm_voucher(BASE_SEPOLIA, 2 * PRICE)).await else {
+        panic!("a voucher the dead node was paid with is accepted again");
+    };
+    assert!(matches!(
+        pay(&fresh, &evm_voucher(BASE_SEPOLIA, 3 * PRICE)).await,
+        Outcome::Fulfilled
+    ));
+    let full = u128::from(3 * PRICE);
+    for _ in 0..200 {
+        if landed(&chain).await == full {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        landed(&chain).await,
+        full,
+        "the full cumulative amount is landed"
+    );
+    assert_eq!(
+        recorded.lock().unwrap().len(),
+        3,
+        "three writes were paid for"
+    );
+}
+
+/// A node whose claims are kept in a store it cannot reach does not start
+/// from an empty replay: `connect` refuses it, naming the claim store, and
+/// a key file that holds no key is refused by name before anything is dialed.
+#[tokio::test]
+async fn a_node_does_not_start_without_its_claim_store() {
+    let mut signer_key = tempfile::NamedTempFile::new().expect("signer key");
+    signer_key.write_all(&[0x07; 32]).expect("write");
+    let mut agent_key = tempfile::NamedTempFile::new().expect("agent key");
+    agent_key.write_all(&[0x09; 32]).expect("write");
+    let empty_key = tempfile::NamedTempFile::new().expect("empty key");
+    // Nothing listens on port 1: the store cannot be reached.
+    let config = |key: &std::path::Path| {
+        support::load_config(&format!(
+            r#"
+client_edge_addr = "127.0.0.1:0"
+
+[signer]
+key_file = "{signer_key}"
+
+[claim_store]
+ic_url = "http://127.0.0.1:1"
+canister_id = "rrkah-fqaaa-aaaaa-aaaaq-cai"
+key_file = "{key}"
+settle_cap = 1000
+"#,
+            signer_key = signer_key.path().display(),
+            key = key.display(),
+        ))
+    };
+
+    let Err(error) = connector_cli::connect(&config(agent_key.path())).await else {
+        panic!("a node started without reading its claims back");
+    };
+    assert!(
+        matches!(
+            error,
+            connector_cli::RuntimeError::ClaimStoreUnreadable { .. }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("[claim_store]"), "{error}");
+
+    let Err(error) = connector_cli::connect(&config(empty_key.path())).await else {
+        panic!("a node started with no claim store key");
+    };
+    assert!(
+        matches!(error, connector_cli::RuntimeError::ClaimStoreKey { .. }),
+        "{error}"
+    );
 }

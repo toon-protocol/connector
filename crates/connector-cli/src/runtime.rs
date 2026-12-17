@@ -16,29 +16,30 @@ use std::sync::Arc;
 use axum::Router;
 
 use connector_chain_rpc::{Circuit, RpcTransport};
+use connector_claim_store_ic::IcClaimStore;
 use connector_client_edge::zk_note::{SlotClock, ZkNoteVault};
 use connector_client_edge::{
     ClientClaimGate, ClientPayoutLedger, PeerCarriages, Subsidy, UnresolvableLookupBudgetPolicy,
 };
 use connector_config::{
-    Config, EvmSettlementConfig, PeerCarriage, SecretLocation, SettlementChain, SettlementConfig,
-    SolanaSettlementConfig, XrplSettlementConfig,
+    ClaimStoreConfig, Config, EvmSettlementConfig, PeerCarriage, SecretLocation, SettlementChain,
+    SettlementConfig, SolanaSettlementConfig, XrplSettlementConfig,
 };
 use connector_domain::Network;
 use connector_rate_source_evm::UniswapV3RateSource;
 use connector_runtime::{
-    AppClient, BatchChannels, BoundedHttpSelfDescription, ConfigPayChannel, ConfigPeerChannel,
-    ConfigPeering, ConfigPeeringError, Connector, DeclaredRates, FileJournal, HttpAppClient,
-    InMemoryJournal, Journal, JournalError, OutboundChannels, OutboundRestoreError, PeerRegistrar,
-    PeerRoute, PeerRouteStore, PeerRouteStoreError, PeerTransport, PeeringWiring,
+    AppClient, BatchChannels, BoundedHttpSelfDescription, ClaimStoreJournal, ConfigPayChannel,
+    ConfigPeerChannel, ConfigPeering, ConfigPeeringError, Connector, DeclaredRates, FileJournal,
+    HttpAppClient, InMemoryJournal, Journal, JournalError, OutboundChannels, OutboundRestoreError,
+    PeerRegistrar, PeerRoute, PeerRouteStore, PeerRouteStoreError, PeerTransport, PeeringWiring,
     QuotePathUnusable, RatePoller, RateSources, RuntimePeers, SelfDescriptionSource,
     SettlementNetwork, SettlementNetworks, SharedRateTable, SystemClock,
 };
-use connector_settlement::batch::BatchSettlementError;
+use connector_settlement::batch::{BatchSettlementError, CapSettler};
 use connector_settlement_evm::{DepositRoute, EvmBatchSettlementBackend};
 use connector_settlement_solana::batch::SolanaBatchSettlement;
 use connector_settlement_xrpl::XrplBatchSettlement;
-use connector_signer::{LocalSigner, Signer, SignerError, XrplSigner};
+use connector_signer::{IcCallerKey, LocalSigner, Signer, SignerError, XrplSigner};
 
 use crate::batch_settlement::{
     restore_journaled_channels, ClaimGateVouchers, GateChannelNetworks, NetworkVouchers,
@@ -282,6 +283,13 @@ pub enum RuntimeError {
     /// is still syncing), so the settlement account's funding cannot be
     /// checked (ADR 0087 decision 5). Refused rather than assumed.
     XrplReserveUnreported { table: String },
+    /// `[claim_store] key_file` could not be read, or holds no secp256k1
+    /// secret: neither 32 raw bytes nor 64 hex characters of a valid key.
+    ClaimStoreKey { path: PathBuf, reason: String },
+    /// The claim store could not be reached, or did not answer for the
+    /// claims it holds (issue #1757). A node whose claims live there must
+    /// not serve from an empty replay.
+    ClaimStoreUnreadable { reason: String },
 }
 
 impl fmt::Display for RuntimeError {
@@ -330,6 +338,16 @@ impl fmt::Display for RuntimeError {
                  a chain x402 is deployed to, or remove the table"
             ),
             RuntimeError::ZkNoteKey(refusal) => write!(f, "{refusal}"),
+            RuntimeError::ClaimStoreKey { path, reason } => write!(
+                f,
+                "[claim_store] key_file at {} is unusable: {reason}",
+                path.display()
+            ),
+            RuntimeError::ClaimStoreUnreadable { reason } => write!(
+                f,
+                "[claim_store]: the claims could not be read back, and a node whose claims are \
+                 kept there does not serve without them: {reason}"
+            ),
             RuntimeError::ZkNoteEndpointUnusable { key, message } => write!(
                 f,
                 "[zk_note] {key} could not be set up: {message}"
@@ -1202,8 +1220,28 @@ pub struct Parts {
     pub rate_table: Option<SharedRateTable>,
     /// `Some` exactly when `[zk_note]` is written.
     pub zk_edge: Option<ZkEdgeParts>,
+    /// `Some` exactly when `[claim_store]` is written: the client edge's
+    /// journal, already wrapped (it is also `journals.client_edge`), and the
+    /// settle cap.
+    pub claim_store: Option<ClaimStoreParts>,
     pub state_dir_lock: Option<std::fs::File>,
 }
+
+/// A node's claim store (issue #1757, ADR 0091): the journal that saves the
+/// client edge's claims to it, and the most a channel may hold above what is
+/// landed before the node lands it.
+pub struct ClaimStoreParts {
+    pub journal: Arc<ClaimStoreJournal>,
+    pub settle_cap: u128,
+}
+
+/// How often a claim the store did not take is tried again. A save is also
+/// tried the moment a claim is accepted; this is only the retry.
+pub const CLAIM_STORE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often each network's cap settler compares what its channels hold with
+/// what is landed. A pass under the cap reads no chain, so it can be often.
+pub const CAP_SETTLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How often the zk edge closes the allowances that have expired
 /// (`ClientClaimGate::run_allowance_sweep`, ADR 0080 decision 4). An
@@ -1355,6 +1393,18 @@ pub async fn connect(config: &Config) -> Result<Parts, RuntimeError> {
         Some(zk_note) => Some(connect_zk_edge(config, zk_note).await?),
         None => None,
     };
+    // Issue #1757: a node whose claims are kept in a claim store reads them
+    // back now, before anything is served, and its client-edge journal saves
+    // every claim it accepts there from here on.
+    let mut journals = journals;
+    let claim_store = match config.claim_store() {
+        Some(table) => {
+            let parts = connect_claim_store(table, Arc::clone(&journals.client_edge)).await?;
+            journals.client_edge = Arc::clone(&parts.journal) as Arc<dyn Journal>;
+            Some(parts)
+        }
+        None => None,
+    };
     Ok(Parts {
         config: config.clone(),
         signer,
@@ -1366,8 +1416,90 @@ pub async fn connect(config: &Config) -> Result<Parts, RuntimeError> {
         carriages,
         rate_table,
         zk_edge,
+        claim_store,
         state_dir_lock,
     })
+}
+
+/// The claim store `table` names, called as its key, and the client edge's
+/// journal wrapped to save to it -- every claim the store holds read back
+/// first (issue #1757, ADR 0091).
+async fn connect_claim_store(
+    table: &ClaimStoreConfig,
+    client_edge: Arc<dyn Journal>,
+) -> Result<ClaimStoreParts, RuntimeError> {
+    let path = table.key_file().clone();
+    let unusable = |reason: String| RuntimeError::ClaimStoreKey {
+        path: path.clone(),
+        reason,
+    };
+    let bytes = std::fs::read(&path).map_err(|error| unusable(error.to_string()))?;
+    let secret = decode_secret_key(&bytes).ok_or_else(|| {
+        unusable("it holds neither 32 raw bytes nor 64 hex characters".to_string())
+    })?;
+    let key = IcCallerKey::from_secret_bytes(secret)
+        .map_err(|_| unusable("it is no secp256k1 secret key".to_string()))?;
+    tracing::info!(
+        canister = table.canister_id(),
+        caller = %connector_claim_store_ic::caller_principal(&key),
+        "saving claims to the claim store"
+    );
+    let unreadable = |reason: String| RuntimeError::ClaimStoreUnreadable { reason };
+    let store = IcClaimStore::connect(table.ic_url(), table.canister_id(), key)
+        .await
+        .map_err(|error| unreadable(error.to_string()))?;
+    let journal = ClaimStoreJournal::open(client_edge, Arc::new(store))
+        .await
+        .map_err(|error| unreadable(error.to_string()))?;
+    Ok(ClaimStoreParts {
+        journal: Arc::new(journal),
+        settle_cap: u128::from(table.settle_cap()),
+    })
+}
+
+/// Keep `claim_store`'s writer running, and land each network's channels
+/// once one holds more than the cap above what is landed (issue #1757).
+/// Spawned for the life of the process.
+fn spawn_claim_store(
+    claim_store: &ClaimStoreParts,
+    settlement_networks: &SettlementNetworks,
+    gate: &Arc<ClientClaimGate>,
+) {
+    claim_store.journal.spawn_writer(CLAIM_STORE_RETRY_INTERVAL);
+    let networks = settlement_networks.networks();
+    for network in settlement_networks.iter() {
+        let settler = CapSettler::new(
+            network.receiver(),
+            Arc::new(NetworkVouchers {
+                held: ClaimGateVouchers(Arc::clone(gate)),
+                network: network.network().clone(),
+                networks: networks.clone(),
+            }),
+            claim_store.settle_cap,
+        );
+        let caip2 = network.network().to_string();
+        tokio::spawn(async move {
+            loop {
+                for outcome in settler.pass().await {
+                    match outcome {
+                        Ok(landed) => tracing::info!(
+                            network = %caip2,
+                            channel = %landed.state.id,
+                            landed = %landed.state.landed,
+                            transaction = %landed.transaction,
+                            "landed a channel past the settle cap"
+                        ),
+                        Err(error) => tracing::warn!(
+                            network = %caip2,
+                            %error,
+                            "could not land a channel past the settle cap; trying again"
+                        ),
+                    }
+                }
+                tokio::time::sleep(CAP_SETTLE_INTERVAL).await;
+            }
+        });
+    }
 }
 
 /// Open the journals under `state_dir`, creating it if it is not there yet,
@@ -1459,6 +1591,7 @@ pub async fn assemble(parts: Parts) -> Result<Runtime, RuntimeError> {
         carriages,
         rate_table,
         zk_edge,
+        claim_store,
         state_dir_lock,
     } = parts;
     let Journals {
@@ -1533,6 +1666,9 @@ pub async fn assemble(parts: Parts) -> Result<Runtime, RuntimeError> {
     )?;
 
     spawn_batch_settlement_watchers(&settlement_networks, &claim_gate);
+    if let Some(claim_store) = &claim_store {
+        spawn_claim_store(claim_store, &settlement_networks, &claim_gate);
+    }
     // ADR 0080 decision 4: a zk edge closes the allowances that expire, for
     // as long as it runs.
     if zk_note_terms.is_some() {
