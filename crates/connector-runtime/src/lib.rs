@@ -4,6 +4,7 @@ mod app_client;
 mod attribution;
 mod batch_channels;
 mod claim;
+mod claim_store;
 mod clock;
 mod connector;
 mod journal;
@@ -51,6 +52,10 @@ pub use batch_channels::{
     OutboundChannels, OutboundRestoreError, WithdrawStep,
 };
 pub use claim::{ClaimAckOutcome, ClaimRejectReason, Covering};
+pub use claim_store::{
+    assert_upholds_the_claim_store_contract, ClaimStore, ClaimStoreError, ClaimStoreJournal,
+    InMemoryClaimStore, SaveRefusal, StoredClaim, WritePass,
+};
 pub use clock::{Clock, SystemClock, TestClock};
 pub use connector::{
     ChannelNetworks, ClientRouteFacts, ClientRouteKind, ClientRoutePrice, ConfigPeeringError,
