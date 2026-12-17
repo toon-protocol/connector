@@ -1,6 +1,6 @@
-//! The claim store (issue #1757): where a connector that keeps nothing on
-//! disk saves its latest claim on each channel, and where a connector on a
-//! fresh machine reads them back before it serves.
+//! The claim store (issue #1757, ADR 0091): where a connector that keeps
+//! nothing on disk saves its latest claim on each channel, and where a
+//! connector on a fresh machine reads them back before it serves.
 //!
 //! [`ClaimStore`] is the port. A claim holds no secret -- its payer signed
 //! it and only its payee can redeem it -- so a store may show every claim to
@@ -9,18 +9,28 @@
 //! write never takes the connector back. [`InMemoryClaimStore`] is the fake
 //! (ADR 0007), held to [`assert_upholds_the_claim_store_contract`]; the real
 //! store is a canister, reached through `connector-claim-store-ic`.
+//!
+//! What a store keeps is an encoding of this module's own, versioned
+//! ([`STORED_CLAIM_VERSION`]), and never a journal line: a store outlives
+//! any one build, so ADR 0090's journal encodings may change without the
+//! stored claims changing with them. A build that reads a version it does
+//! not know refuses to start, by name.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use connector_domain::JournalEntry;
+use futures_util::stream::{self, StreamExt};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::Notify;
 
-use crate::journal::{decode_line, encode_line, Journal, JournalError};
+use crate::journal::Journal;
+use crate::journal::JournalError;
 
 /// One channel's claim as a store keeps it: the channel's journal key, the
 /// claim's cumulative amount, and the claim itself as the connector wrote it
@@ -62,6 +72,10 @@ pub enum ClaimStoreError {
     /// The store answered with a claim this connector cannot read back.
     #[error("the claim store holds a claim for '{channel}' this build cannot read: {reason}")]
     Unreadable { channel: String, reason: String },
+    /// The journal the store's journal wraps -- this machine's own, on its
+    /// disk -- could not be read at open.
+    #[error("the client edge's own journal could not be read: {reason}")]
+    LocalJournalUnreadable { reason: String },
 }
 
 /// Where a connector keeps its latest claim on each channel (issue #1757).
@@ -69,7 +83,9 @@ pub enum ClaimStoreError {
 pub trait ClaimStore: Send + Sync {
     /// Keep `claim` for its channel, if it is higher than the one kept.
     /// A claim not higher is refused with [`SaveRefusal::NotHigher`], naming
-    /// what is held, and changes nothing.
+    /// what is held, and changes nothing. A caller the store does not
+    /// trust is refused [`SaveRefusal::NotTrusted`] before anything else is
+    /// judged.
     async fn save(&self, claim: StoredClaim) -> Result<(), ClaimStoreError>;
 
     /// Every claim kept, one a channel, in the order of the channels' ids.
@@ -83,8 +99,15 @@ pub trait ClaimStore: Send + Sync {
 pub struct InMemoryClaimStore {
     claims: Mutex<BTreeMap<String, StoredClaim>>,
     unreachable: AtomicBool,
+    untrusting: AtomicBool,
     attempts: Mutex<Vec<StoredClaim>>,
 }
+
+/// Every lock in [`InMemoryClaimStore`] is held for one push, insert or
+/// clone of plain data and released before anything else runs, so no
+/// holder can panic and leave one poisoned.
+const FAKE_LOCK: &str = "the in-memory claim store's locks are held only for one map or vec \
+                         operation, which does not panic";
 
 impl InMemoryClaimStore {
     pub fn new() -> InMemoryClaimStore {
@@ -97,10 +120,16 @@ impl InMemoryClaimStore {
         self.unreachable.store(unreachable, Ordering::SeqCst);
     }
 
+    /// Refuse every save as [`SaveRefusal::NotTrusted`] (`false`), as a
+    /// store not given this connector's key does, or trust it (`true`).
+    pub fn set_trusting(&self, trusting: bool) {
+        self.untrusting.store(!trusting, Ordering::SeqCst);
+    }
+
     /// Every claim this store was sent and answered, kept or refused, in
     /// order: what a test reads to show a lower claim was never sent.
     pub fn attempts(&self) -> Vec<StoredClaim> {
-        self.attempts.lock().expect("claim store lock").clone()
+        self.attempts.lock().expect(FAKE_LOCK).clone()
     }
 
     fn reachable(&self) -> Result<(), ClaimStoreError> {
@@ -117,11 +146,11 @@ impl InMemoryClaimStore {
 impl ClaimStore for InMemoryClaimStore {
     async fn save(&self, claim: StoredClaim) -> Result<(), ClaimStoreError> {
         self.reachable()?;
-        self.attempts
-            .lock()
-            .expect("claim store lock")
-            .push(claim.clone());
-        let mut claims = self.claims.lock().expect("claim store lock");
+        self.attempts.lock().expect(FAKE_LOCK).push(claim.clone());
+        if self.untrusting.load(Ordering::SeqCst) {
+            return Err(ClaimStoreError::Refused(SaveRefusal::NotTrusted));
+        }
+        let mut claims = self.claims.lock().expect(FAKE_LOCK);
         if let Some(held) = claims.get(&claim.channel) {
             if held.cumulative >= claim.cumulative {
                 return Err(ClaimStoreError::Refused(SaveRefusal::NotHigher {
@@ -138,7 +167,7 @@ impl ClaimStore for InMemoryClaimStore {
         Ok(self
             .claims
             .lock()
-            .expect("claim store lock")
+            .expect(FAKE_LOCK)
             .values()
             .cloned()
             .collect())
@@ -188,25 +217,61 @@ pub async fn assert_upholds_the_claim_store_contract(store: &dyn ClaimStore) {
     );
 }
 
+/// The version of the encoding a claim is stored in. Version 1 is a JSON
+/// object of this module's own (`StoredClaimV1`), not a journal line: a
+/// change to a journal's encoding (ADR 0090) changes nothing here. A change
+/// to this encoding is a new version, and an older build refuses it at
+/// open, by name ([`ClaimStoreError::Unreadable`]): stored claims are only
+/// ever rolled forward, as ADR 0090 says of a journal.
+pub const STORED_CLAIM_VERSION: u32 = 1;
+
+/// A batch channel's latest accepted claim, as version 1 stores it: the
+/// channel's admission (its presentation) and the claim itself. Bytes are
+/// standard base64, and the amount a decimal string, so no JSON reader
+/// rounds it.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredClaimV1 {
+    version: u32,
+    channel: String,
+    presentation: String,
+    nonce: u64,
+    cumulative: String,
+    signature: String,
+}
+
+/// Only the version, read first, so a version this build does not know is
+/// refused as that rather than as a malformed claim.
+#[derive(Deserialize)]
+struct StoredClaimVersion {
+    version: u32,
+}
+
+/// Saves at most this many claims at once: a pass over many channels does
+/// not wait for each save in turn, nor open a call per channel at once.
+pub const MAX_CONCURRENT_SAVES: usize = 8;
+
 /// A [`Journal`] that also saves each channel's latest accepted claim to a
 /// [`ClaimStore`], and on open reads every stored claim back into its replay
 /// (issue #1757). It wraps the client edge's journal: the claim gate writes
 /// and replays through it unchanged.
 ///
 /// **What is saved.** For each batch-settlement channel, its latest
-/// [`JournalEntry::InboundClaimAccepted`], together with the channel's
-/// [`JournalEntry::BatchChannelAdmitted`] -- the two journal lines, as the
-/// claim's bytes -- so a connector on an empty disk replays a channel it
-/// never admitted itself, presentation and all. A key with no presentation
-/// (a zk allowance's) is not a channel any chain lands and is not saved.
+/// [`JournalEntry::InboundClaimAccepted`] together with the channel's
+/// [`JournalEntry::BatchChannelAdmitted`] presentation, in the store's own
+/// encoding ([`STORED_CLAIM_VERSION`]), so a connector on an empty disk
+/// replays a channel it never admitted itself, presentation and all. A key
+/// with no presentation (a zk allowance's) is not a channel any chain lands
+/// and is not saved; a `[claim_store]` node is no zk edge (ADR 0091).
 ///
 /// **When.** An append is durable once the wrapped journal says so, as
 /// before; the save follows on [`Self::write_pending`], which a writer task
 /// runs ([`Self::spawn_writer`]). Only each channel's highest unsaved claim
-/// is sent. A claim not higher than what the store is known to hold is
-/// never sent, so a rolled-back watermark is never written back over a
-/// higher stored one. A write that fails is tried again on the next pass;
-/// what a dead machine had not saved is bounded by the settle cap.
+/// is sent, [`MAX_CONCURRENT_SAVES`] at a time. A claim not higher than what
+/// the store is known to hold is never sent, so a rolled-back watermark is
+/// never written back over a higher stored one. A write that fails stays
+/// queued for the next pass; what a dead machine had not saved is bounded
+/// by the settle cap.
 pub struct ClaimStoreJournal {
     inner: Arc<dyn Journal>,
     store: Arc<dyn ClaimStore>,
@@ -217,11 +282,13 @@ pub struct ClaimStoreJournal {
 
 #[derive(Default)]
 struct Mirror {
-    /// Each batch channel's `batch_channel_admitted` line's entry.
+    /// Each batch channel's `batch_channel_admitted` presentation.
     presentations: HashMap<String, Vec<u8>>,
     /// The highest cumulative amount the store is known to hold, by channel.
     held: HashMap<String, u128>,
-    /// The highest claim not yet saved, by channel.
+    /// The highest claim not yet saved, by channel. A claim leaves only
+    /// once the store is known to hold it or more, so a pass that fails --
+    /// or a writer that dies mid-pass -- loses nothing.
     pending: BTreeMap<String, StoredClaim>,
 }
 
@@ -239,8 +306,9 @@ impl Mirror {
             }
             JournalEntry::InboundClaimAccepted {
                 channel_id,
+                nonce,
                 cumulative_amount,
-                ..
+                signature,
             } => {
                 let Some(presentation) = self.presentations.get(channel_id) else {
                     return;
@@ -253,17 +321,19 @@ impl Mirror {
                 {
                     return;
                 }
-                let admitted = JournalEntry::BatchChannelAdmitted {
-                    channel_id: channel_id.clone(),
-                    presentation: presentation.clone(),
-                };
-                let claim = format!("{}\n{}", encode_line(&admitted), encode_line(entry));
+                let claim = encode_claim(
+                    channel_id,
+                    presentation,
+                    *nonce,
+                    *cumulative_amount,
+                    signature,
+                );
                 self.pending.insert(
                     channel_id.clone(),
                     StoredClaim {
                         channel: channel_id.clone(),
                         cumulative: *cumulative_amount,
-                        claim: claim.into_bytes(),
+                        claim,
                     },
                 );
             }
@@ -271,9 +341,9 @@ impl Mirror {
         }
     }
 
-    /// The store holds at least `held` for `channel`: drop a queued claim
-    /// it already covers.
-    fn holds(&mut self, channel: &str, held: u128) {
+    /// Record that the store holds at least `held` for `channel`, and drop
+    /// a queued claim it already covers.
+    fn record_held(&mut self, channel: &str, held: u128) {
         let known = self.held.entry(channel.to_string()).or_insert(held);
         *known = (*known).max(held);
         if self
@@ -293,9 +363,14 @@ pub struct WritePass {
     pub saved: usize,
     /// Claims the store already held as high, or higher.
     pub held_already: usize,
-    /// Claims left for the next pass: the store did not answer, or does not
-    /// trust this connector's key yet, or keeps no more channels.
+    /// Claims left for the next pass: the store did not answer, or keeps no
+    /// more channels.
     pub retrying: usize,
+    /// Claims the store refused because it does not trust this connector's
+    /// key: left for the next pass too, but no save will succeed until the
+    /// store is given the key. Kept apart from [`Self::retrying`] so the
+    /// writer can say so loudly.
+    pub not_trusted: usize,
     /// Claims the store refused as too large, dropped.
     pub dropped: usize,
 }
@@ -305,6 +380,14 @@ impl ClaimStoreJournal {
     /// that does not answer, or holds a claim this build cannot read, is an
     /// error: a connector must not serve from an empty replay when its
     /// claims are only somewhere it could not read.
+    ///
+    /// When the store holds a claim, the first one is sent back to it once,
+    /// as a check that the store takes this connector's writes: a store that
+    /// does is bound to answer [`SaveRefusal::NotHigher`] and keep nothing,
+    /// and one that does not answers [`SaveRefusal::NotTrusted`], which
+    /// refuses the open. An empty store has nothing to send back, so a key
+    /// it does not trust is found at the first save instead
+    /// ([`WritePass::not_trusted`]).
     ///
     /// Claims `inner` holds (a restart on the same disk) that are higher
     /// than what the store holds are queued, so they are saved on the first
@@ -316,19 +399,29 @@ impl ClaimStoreJournal {
         let stored = store.claims().await?;
         let mut mirror = Mirror::default();
         let mut restored = Vec::new();
-        for claim in stored {
-            let entries = read_back(&claim)?;
+        for claim in &stored {
+            let entries = read_back(claim)?;
             for entry in &entries {
                 mirror.observe(entry);
             }
-            mirror.holds(&claim.channel, claim.cumulative);
+            mirror.record_held(&claim.channel, claim.cumulative);
             restored.extend(entries);
+        }
+        if let Some(first) = stored.first() {
+            match store.save(first.clone()).await {
+                Err(ClaimStoreError::Refused(SaveRefusal::NotTrusted)) => {
+                    return Err(ClaimStoreError::Refused(SaveRefusal::NotTrusted))
+                }
+                Err(error @ ClaimStoreError::Unanswered(_)) => return Err(error),
+                // Anything else is an answer from a store that judged the
+                // claim, so it trusts the caller.
+                _ => {}
+            }
         }
         let local = inner
             .read_all()
-            .map_err(|error| ClaimStoreError::Unreadable {
-                channel: String::new(),
-                reason: format!("the wrapped journal could not be read: {error}"),
+            .map_err(|error| ClaimStoreError::LocalJournalUnreadable {
+                reason: error.to_string(),
             })?;
         for entry in &local {
             mirror.observe(entry);
@@ -342,29 +435,49 @@ impl ClaimStoreJournal {
         })
     }
 
-    /// Send every pending claim to the store, once each.
+    /// The mirror, even after a panic while it was held: every change to it
+    /// keeps a maximum or replaces a claim with a higher one, so a change
+    /// cut short leaves it lower than it could be, never wrong -- at worst
+    /// a claim is sent that the store then refuses as not higher.
+    fn mirror(&self) -> MutexGuard<'_, Mirror> {
+        self.mirror.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Send every pending claim to the store, [`MAX_CONCURRENT_SAVES`] at a
+    /// time. A claim stays pending until the store is known to hold it.
     pub async fn write_pending(&self) -> WritePass {
-        let pending: Vec<StoredClaim> = {
-            let mut mirror = self.mirror.lock().expect("claim store mirror lock");
-            std::mem::take(&mut mirror.pending).into_values().collect()
-        };
+        let pending: Vec<StoredClaim> = self.mirror().pending.values().cloned().collect();
+        let outcomes: Vec<(StoredClaim, Result<(), ClaimStoreError>)> = stream::iter(pending)
+            .map(|claim| async move {
+                let outcome = self.store.save(claim.clone()).await;
+                (claim, outcome)
+            })
+            .buffer_unordered(MAX_CONCURRENT_SAVES)
+            .collect()
+            .await;
         let mut pass = WritePass::default();
-        for claim in pending {
-            let channel = claim.channel.clone();
+        let mut mirror = self.mirror();
+        for (claim, outcome) in outcomes {
+            let channel = claim.channel;
             let cumulative = claim.cumulative;
-            let outcome = self.store.save(claim.clone()).await;
-            let mut mirror = self.mirror.lock().expect("claim store mirror lock");
             match outcome {
                 Ok(()) => {
                     pass.saved += 1;
-                    mirror.holds(&channel, cumulative);
+                    mirror.record_held(&channel, cumulative);
                 }
                 Err(ClaimStoreError::Refused(SaveRefusal::NotHigher { held })) => {
                     pass.held_already += 1;
-                    mirror.holds(&channel, held);
+                    mirror.record_held(&channel, held);
                 }
                 Err(ClaimStoreError::Refused(SaveRefusal::TooLarge)) => {
                     pass.dropped += 1;
+                    if mirror
+                        .pending
+                        .get(&channel)
+                        .is_some_and(|queued| queued.cumulative == cumulative)
+                    {
+                        mirror.pending.remove(&channel);
+                    }
                     tracing::error!(
                         channel,
                         cumulative = %cumulative,
@@ -372,32 +485,82 @@ impl ClaimStoreJournal {
                          only settling protects it"
                     );
                 }
+                Err(ClaimStoreError::Refused(SaveRefusal::NotTrusted)) => {
+                    pass.not_trusted += 1;
+                }
                 Err(error) => {
                     pass.retrying += 1;
                     tracing::warn!(channel, %error, "a claim was not saved; trying again");
-                    // A higher claim queued meanwhile supersedes this one.
-                    mirror.pending.entry(channel).or_insert(claim);
                 }
             }
+        }
+        if pass.not_trusted > 0 {
+            tracing::error!(
+                claims = pass.not_trusted,
+                "the claim store does not trust this node's key, so no claim is saved there: \
+                 give the store the caller principal this node logged at boot. Until then only \
+                 the settle cap protects what this node is paid"
+            );
         }
         pass
     }
 
     /// Run [`Self::write_pending`] whenever a claim is appended, and every
-    /// `retry_every` while one is left over. Spawned for the life of the
-    /// process.
+    /// `retry_every` while one is left over, for the life of the process.
+    ///
+    /// The writer is supervised: should a pass panic, the panic is logged
+    /// and the writer started again after `retry_every`. Nothing pending is
+    /// lost by it, since a claim stays pending until it is saved. The
+    /// returned handle is the supervisor's, which ends only if the runtime
+    /// cancels it.
     pub fn spawn_writer(self: &Arc<Self>, retry_every: Duration) -> tokio::task::JoinHandle<()> {
         let journal = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                let _ = tokio::time::timeout(retry_every, journal.wake.notified()).await;
-                journal.write_pending().await;
+                let writer = Arc::clone(&journal);
+                let run = tokio::spawn(async move {
+                    loop {
+                        let _ = tokio::time::timeout(retry_every, writer.wake.notified()).await;
+                        writer.write_pending().await;
+                    }
+                });
+                match run.await {
+                    Err(error) if error.is_panic() => {
+                        tracing::error!(
+                            %error,
+                            "the claim store writer panicked; starting it again"
+                        );
+                        tokio::time::sleep(retry_every).await;
+                    }
+                    // Cancelled with the runtime, or (never) returned.
+                    _ => return,
+                }
             }
         })
     }
 }
 
-/// A stored claim's journal lines, checked against what the store says it
+/// `channel`'s latest claim in the store's encoding, version 1.
+fn encode_claim(
+    channel: &str,
+    presentation: &[u8],
+    nonce: u64,
+    cumulative: u128,
+    signature: &[u8],
+) -> Vec<u8> {
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let v1 = StoredClaimV1 {
+        version: STORED_CLAIM_VERSION,
+        channel: channel.to_string(),
+        presentation: base64.encode(presentation),
+        nonce,
+        cumulative: cumulative.to_string(),
+        signature: base64.encode(signature),
+    };
+    serde_json::to_vec(&v1).expect("a struct of strings and integers serialises to JSON")
+}
+
+/// A stored claim's journal entries, checked against what the store says it
 /// is: the channel's admission, then its accepted claim, of the stored
 /// channel and amount.
 fn read_back(claim: &StoredClaim) -> Result<Vec<JournalEntry>, ClaimStoreError> {
@@ -405,31 +568,46 @@ fn read_back(claim: &StoredClaim) -> Result<Vec<JournalEntry>, ClaimStoreError> 
         channel: claim.channel.clone(),
         reason,
     };
-    let text = std::str::from_utf8(&claim.claim)
-        .map_err(|_| unreadable("its bytes are not journal lines".to_string()))?;
-    let entries = text
-        .lines()
-        .map(decode_line)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| unreadable(error.to_string()))?;
-    match entries.as_slice() {
-        [JournalEntry::BatchChannelAdmitted {
-            channel_id: admitted,
-            ..
-        }, JournalEntry::InboundClaimAccepted {
-            channel_id,
-            cumulative_amount,
-            ..
-        }] if *admitted == claim.channel
-            && *channel_id == claim.channel
-            && *cumulative_amount == claim.cumulative =>
-        {
-            Ok(entries)
-        }
-        _ => Err(unreadable(
-            "it is not this channel's admission and its claim of the stored amount".to_string(),
-        )),
+    let version: StoredClaimVersion = serde_json::from_slice(&claim.claim)
+        .map_err(|_| unreadable("it is not a stored claim of any version".to_string()))?;
+    if version.version != STORED_CLAIM_VERSION {
+        return Err(unreadable(format!(
+            "it is stored in encoding version {}, and this build reads only version \
+             {STORED_CLAIM_VERSION}: run a build that reads it (stored claims are only rolled \
+             forward, ADR 0090)",
+            version.version
+        )));
     }
+    let v1: StoredClaimV1 = serde_json::from_slice(&claim.claim)
+        .map_err(|error| unreadable(format!("it is not a version 1 stored claim: {error}")))?;
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let presentation = base64
+        .decode(&v1.presentation)
+        .map_err(|_| unreadable("its presentation is not base64".to_string()))?;
+    let signature = base64
+        .decode(&v1.signature)
+        .map_err(|_| unreadable("its signature is not base64".to_string()))?;
+    let cumulative = v1
+        .cumulative
+        .parse::<u128>()
+        .map_err(|_| unreadable("its cumulative amount is not a number".to_string()))?;
+    if v1.channel != claim.channel || cumulative != claim.cumulative {
+        return Err(unreadable(
+            "it is not this channel's claim of the stored amount".to_string(),
+        ));
+    }
+    Ok(vec![
+        JournalEntry::BatchChannelAdmitted {
+            channel_id: v1.channel.clone(),
+            presentation,
+        },
+        JournalEntry::InboundClaimAccepted {
+            channel_id: v1.channel,
+            nonce: v1.nonce,
+            cumulative_amount: cumulative,
+            signature,
+        },
+    ])
 }
 
 impl Journal for ClaimStoreJournal {
@@ -439,7 +617,7 @@ impl Journal for ClaimStoreJournal {
 
     fn append_batch(&self, entries: &[JournalEntry]) -> Result<(), JournalError> {
         self.inner.append_batch(entries)?;
-        let mut mirror = self.mirror.lock().expect("claim store mirror lock");
+        let mut mirror = self.mirror();
         for entry in entries {
             mirror.observe(entry);
         }
@@ -567,7 +745,8 @@ mod tests {
 
     /// AC: a claim lower than the stored one is never written back -- not
     /// after a rollback took the watermark below it, and not one a fresh
-    /// connector accepts below what its dead predecessor saved.
+    /// connector accepts below what its dead predecessor saved. The open's
+    /// trust check sends the stored claim back as it is, never a lower one.
     #[tokio::test]
     async fn a_claim_lower_than_the_stored_one_is_never_written_back() {
         let store = Arc::new(InMemoryClaimStore::new());
@@ -591,16 +770,13 @@ mod tests {
         assert_eq!(fresh.write_pending().await, WritePass::default());
         assert_eq!(
             sent(&store),
-            [(CHANNEL.to_string(), 300)],
-            "nothing more was sent"
+            [(CHANNEL.to_string(), 300), (CHANNEL.to_string(), 300)],
+            "the save, then the open's check, and nothing lower"
         );
 
         fresh.append(&accepted(CHANNEL, 350)).unwrap();
         fresh.write_pending().await;
-        assert_eq!(
-            sent(&store),
-            [(CHANNEL.to_string(), 300), (CHANNEL.to_string(), 350)]
-        );
+        assert_eq!(sent(&store).last(), Some(&(CHANNEL.to_string(), 350)));
     }
 
     /// A write the store did not answer is tried again on the next pass, and
@@ -649,7 +825,12 @@ mod tests {
         after.write_pending().await;
         assert_eq!(
             sent(&store),
-            [(CHANNEL.to_string(), 100), (CHANNEL.to_string(), 180)]
+            [
+                (CHANNEL.to_string(), 100),
+                (CHANNEL.to_string(), 100),
+                (CHANNEL.to_string(), 180)
+            ],
+            "the save, the open's check, then the claim the disk held above it"
         );
     }
 
@@ -657,21 +838,17 @@ mod tests {
     /// from a replay that silently lost a channel would forget a claim.
     #[tokio::test]
     async fn a_stored_claim_that_does_not_read_back_refuses_the_open() {
-        let lines = |entries: &[JournalEntry]| {
-            entries
-                .iter()
-                .map(encode_line)
-                .collect::<Vec<_>>()
-                .join("\n")
-                .into_bytes()
+        let v1 = |channel: &str, cumulative: u128| {
+            encode_claim(channel, &[0x01], 0, cumulative, &[0x02])
         };
-        for (cumulative, claim) in [
-            (100, b"not a journal line".to_vec()),
-            (100, lines(&[accepted(CHANNEL, 100)])),
-            (999, lines(&[admitted(CHANNEL), accepted(CHANNEL, 100)])),
+        for (cumulative, claim, reason) in [
+            (100, b"accepted\tevm:0xaaaa".to_vec(), "not a stored claim"),
+            (999, v1(CHANNEL, 100), "not this channel's claim"),
+            (100, v1("evm:0xbbbb", 100), "not this channel's claim"),
             (
                 100,
-                lines(&[admitted("evm:0xbbbb"), accepted("evm:0xbbbb", 100)]),
+                br#"{"version":2,"channel":"evm:0xaaaa"}"#.to_vec(),
+                "stored in encoding version 2, and this build reads only version 1",
             ),
         ] {
             let store = Arc::new(InMemoryClaimStore::new());
@@ -688,12 +865,189 @@ mod tests {
                 store as Arc<dyn ClaimStore>,
             )
             .await;
-            assert!(
-                matches!(opened, Err(ClaimStoreError::Unreadable { ref channel, .. }) if channel == CHANNEL),
-                "{:?}",
-                opened.err()
-            );
+            match opened {
+                Err(error @ ClaimStoreError::Unreadable { .. }) => {
+                    assert!(error.to_string().contains(CHANNEL), "{error}");
+                    assert!(error.to_string().contains(reason), "{error}");
+                }
+                other => panic!("{:?}", other.err()),
+            }
         }
+    }
+
+    /// Version 1 of the stored encoding, byte for byte: a change to it is a
+    /// new version, never an edit of this one.
+    #[test]
+    fn version_1_of_the_stored_claim_is_pinned() {
+        assert_eq!(
+            String::from_utf8(encode_claim("evm:0xaaaa", &[1, 2, 3], 7, 250, &[0xff; 2])).unwrap(),
+            r#"{"version":1,"channel":"evm:0xaaaa","presentation":"AQID","nonce":7,"cumulative":"250","signature":"//8="}"#
+        );
+    }
+
+    /// A key the store does not trust refuses the open when the store holds
+    /// a claim to check it with -- before the node serves anything.
+    #[tokio::test]
+    async fn a_key_the_store_does_not_trust_refuses_the_open() {
+        let store = Arc::new(InMemoryClaimStore::new());
+        let first = journal_over(Arc::new(InMemoryJournal::new()), &store).await;
+        first
+            .append_batch(&[admitted(CHANNEL), accepted(CHANNEL, 100)])
+            .unwrap();
+        first.write_pending().await;
+        store.set_trusting(false);
+        let opened = ClaimStoreJournal::open(
+            Arc::new(InMemoryJournal::new()),
+            Arc::clone(&store) as Arc<dyn ClaimStore>,
+        )
+        .await;
+        assert_eq!(
+            opened.err(),
+            Some(ClaimStoreError::Refused(SaveRefusal::NotTrusted))
+        );
+    }
+
+    /// On an empty store there is nothing to check the key with, so the
+    /// first save finds out -- and says so apart from a save that went
+    /// unanswered.
+    #[tokio::test]
+    async fn a_save_the_store_does_not_trust_is_told_apart_from_an_unanswered_one() {
+        let store = Arc::new(InMemoryClaimStore::new());
+        store.set_trusting(false);
+        let journal = journal_over(Arc::new(InMemoryJournal::new()), &store).await;
+        journal
+            .append_batch(&[admitted(CHANNEL), accepted(CHANNEL, 100)])
+            .unwrap();
+        assert_eq!(
+            journal.write_pending().await,
+            WritePass {
+                not_trusted: 1,
+                ..WritePass::default()
+            }
+        );
+        store.set_trusting(true);
+        assert_eq!(journal.write_pending().await.saved, 1, "still pending");
+    }
+
+    /// A journal whose `read_all` fails.
+    struct UnreadableJournal;
+
+    impl Journal for UnreadableJournal {
+        fn append(&self, _: &JournalEntry) -> Result<(), JournalError> {
+            Ok(())
+        }
+        fn append_batch(&self, _: &[JournalEntry]) -> Result<(), JournalError> {
+            Ok(())
+        }
+        fn read_all(&self) -> Result<Vec<JournalEntry>, JournalError> {
+            Err(JournalError::Corrupt("a line".to_string()))
+        }
+    }
+
+    /// This machine's own journal failing to read is not a claim in the
+    /// store that cannot be read, and is not reported as one.
+    #[tokio::test]
+    async fn a_local_journal_that_cannot_be_read_is_reported_as_that() {
+        let opened = ClaimStoreJournal::open(
+            Arc::new(UnreadableJournal),
+            Arc::new(InMemoryClaimStore::new()) as Arc<dyn ClaimStore>,
+        )
+        .await;
+        assert!(
+            matches!(
+                opened,
+                Err(ClaimStoreError::LocalJournalUnreadable { ref reason }) if reason.contains("a line")
+            ),
+            "{:?}",
+            opened.err()
+        );
+    }
+
+    /// A store whose saves each take a second and count how many are in
+    /// flight at once; its first save panics when `panic_once` is set.
+    #[derive(Default)]
+    struct SlowStore {
+        inner: InMemoryClaimStore,
+        in_flight: std::sync::atomic::AtomicUsize,
+        most_in_flight: std::sync::atomic::AtomicUsize,
+        panic_once: AtomicBool,
+    }
+
+    #[async_trait]
+    impl ClaimStore for SlowStore {
+        async fn save(&self, claim: StoredClaim) -> Result<(), ClaimStoreError> {
+            if self.panic_once.swap(false, Ordering::SeqCst) {
+                panic!("the store's client panicked");
+            }
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_in_flight.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            self.inner.save(claim).await
+        }
+
+        async fn claims(&self) -> Result<Vec<StoredClaim>, ClaimStoreError> {
+            self.inner.claims().await
+        }
+    }
+
+    /// A pass saves its channels at once, at most
+    /// [`MAX_CONCURRENT_SAVES`] at a time, not one after another.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_saves_channels_concurrently_up_to_the_bound() {
+        let store = Arc::new(SlowStore::default());
+        let journal = ClaimStoreJournal::open(
+            Arc::new(InMemoryJournal::new()),
+            Arc::clone(&store) as Arc<dyn ClaimStore>,
+        )
+        .await
+        .unwrap();
+        for n in 0..20 {
+            let channel = format!("evm:0x{n:04x}");
+            journal
+                .append_batch(&[admitted(&channel), accepted(&channel, 5)])
+                .unwrap();
+        }
+        let started = tokio::time::Instant::now();
+        assert_eq!(journal.write_pending().await.saved, 20);
+        assert_eq!(
+            store.most_in_flight.load(Ordering::SeqCst),
+            MAX_CONCURRENT_SAVES
+        );
+        assert_eq!(started.elapsed().as_secs(), 3, "20 saves, 8 at a time");
+    }
+
+    /// A writer that panics is started again, and the claim it was saving
+    /// is still saved: nothing pending was lost with it.
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_that_panics_is_started_again_and_loses_nothing() {
+        let store = Arc::new(SlowStore::default());
+        store.panic_once.store(true, Ordering::SeqCst);
+        let journal = Arc::new(
+            ClaimStoreJournal::open(
+                Arc::new(InMemoryJournal::new()),
+                Arc::clone(&store) as Arc<dyn ClaimStore>,
+            )
+            .await
+            .unwrap(),
+        );
+        let supervisor = journal.spawn_writer(Duration::from_secs(10));
+        journal
+            .append_batch(&[admitted(CHANNEL), accepted(CHANNEL, 100)])
+            .unwrap();
+        for _ in 0..100 {
+            if !store.inner.claims().await.unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!(
+            store.inner.claims().await.unwrap()[0].cumulative,
+            100,
+            "the claim was saved after the writer panicked"
+        );
+        assert!(!supervisor.is_finished(), "the supervisor keeps running");
+        supervisor.abort();
     }
 
     /// A store that cannot be reached at open refuses it: a fresh machine
