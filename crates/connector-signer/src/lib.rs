@@ -18,6 +18,10 @@
 //! "a signature recovers to its signer's own public key" check
 //! (`src/contract.rs`).
 //!
+//! Every key file a config names is read here ([`read_secret_key_file`]), so
+//! no other crate reads a secret: `[signer]`, each settlement key, and the
+//! claim store's caller key ([`IcCallerKey::from_key_file`], issue #1757).
+//!
 //! A zk edge's Mina state key (ADR 0080) is here too, as [`ZkStateSigner`]:
 //! read from its key file, held, and used to sign successor states, exposing
 //! nothing but its public half and that one operation.
@@ -51,6 +55,7 @@ mod eip712;
 mod error;
 pub mod giftwrap;
 mod ic_caller;
+mod key_file;
 mod kms;
 mod local;
 pub mod nip59;
@@ -69,6 +74,7 @@ pub use ed25519_signer::{Ed25519Signer, LocalEd25519Signer};
 pub use error::SignerError;
 pub use giftwrap::GiftWrapError;
 pub use ic_caller::IcCallerKey;
+pub use key_file::{read_secret_key_file, KeyFileError};
 pub use kms::{InMemoryKmsBackend, KmsBackend, KmsSigner};
 pub use local::LocalSigner;
 pub use nip59::{unwrap_claim, wrap_claim, Nip59Error, WrappedClaim};
