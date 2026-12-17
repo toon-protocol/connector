@@ -1500,6 +1500,7 @@ dependencies = [
  "chrono",
  "connector-domain",
  "connector-zk-note",
+ "ic_principal",
  "serde",
  "serde_json",
  "tempfile",

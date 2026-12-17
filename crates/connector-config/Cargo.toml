@@ -22,6 +22,9 @@ toml = "0.8"
 url = "2"
 thiserror = "2"
 bs58 = "0.5"
+# `[claim_store] canister_id` (issue #1757) is parsed, checksum and all, into
+# the principal type the claim store's client calls, once, at load.
+ic_principal = "0.1"
 # `[zk_note]` (ADR 0080): the vault address and the tiers are validated against
 # zk_toon's own types, through the connector's one zk-note boundary crate.
 connector-zk-note = { path = "../connector-zk-note" }

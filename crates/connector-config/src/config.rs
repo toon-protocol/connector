@@ -26,7 +26,9 @@ use crate::peering_asset::{resolve_peering_assets, PeeringAssets};
 use crate::route::{resolve_routes, PeerRouteConfig, RawChild, RawRoute, StaticRoute};
 use crate::secret::{RawSignerConfig, SecretLocation};
 
-use crate::claim_store::{resolve_claim_store, ClaimStoreConfig, RawClaimStoreTable};
+use crate::claim_store::{
+    resolve_claim_store, ClaimStoreConfig, ClaimStoreNeighbours, RawClaimStoreTable,
+};
 use crate::settlement::{
     check_settlement_rpc_routes, resolve_settlement, RawSettlementSection, SettlementConfig,
     SettlementTables,
@@ -638,7 +640,20 @@ impl Config {
             .zk_note
             .map(|table| resolve_zk_note(table, socks_proxy.as_ref()))
             .transpose()?;
-        let claim_store = raw.claim_store.map(resolve_claim_store).transpose()?;
+        let claim_store = raw
+            .claim_store
+            .map(|table| {
+                resolve_claim_store(
+                    table,
+                    &ClaimStoreNeighbours {
+                        settlements: &settlements,
+                        operator: operator.is_some(),
+                        pay_channels: !pay_channels.is_empty(),
+                        zk_note: zk_note.is_some(),
+                    },
+                )
+            })
+            .transpose()?;
         let denomination = resolve_denomination(
             raw.tokens,
             raw.rates,
