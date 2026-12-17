@@ -50,6 +50,7 @@ mod ed25519_signer;
 mod eip712;
 mod error;
 pub mod giftwrap;
+mod ic_caller;
 mod kms;
 mod local;
 pub mod nip59;
@@ -67,6 +68,7 @@ pub use claim_state_challenge::{
 pub use ed25519_signer::{Ed25519Signer, LocalEd25519Signer};
 pub use error::SignerError;
 pub use giftwrap::GiftWrapError;
+pub use ic_caller::IcCallerKey;
 pub use kms::{InMemoryKmsBackend, KmsBackend, KmsSigner};
 pub use local::LocalSigner;
 pub use nip59::{unwrap_claim, wrap_claim, Nip59Error, WrappedClaim};
