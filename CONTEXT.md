@@ -383,7 +383,8 @@ _Avoid_: backup, claim database
 
 **Settle cap**:
 The most a channel may hold above what is landed on chain before a node with a **claim store** lands
-it: what a node that dies before saving a claim can lose.
+it, set per settlement table in that table's token. With its refuse margin, past which the node takes
+no more vouchers on the channel, it bounds what a node that dies before saving a claim can lose.
 _Avoid_: cap (alone — the per-packet cap is ADR 0049's)
 
 **Voucher**:

@@ -594,10 +594,17 @@ what a refresh changes is an observation.
 **`[claim_store]` keeps a node's claims in a claim store** ([ADR 0091](../adr/0091-a-node-may-keep-its-claims-in-a-claim-store-and-settle-past-a-cap.md)),
 a canister that keeps each channel's highest claim; absent, claims are only in the client-edge journal.
 It names `ic_url` (the IC network's API endpoint, http or https; a loopback one's root key is fetched
-from it), `canister_id` (the store, as a principal's text), `key_file` (the secp256k1 secret the node
-calls the store as, 32 raw bytes or 64 hex, by path: a file whatever runs the node puts there) and
-`settle_cap` (base units: a channel holding more than this above what is landed is landed). The node
-reads every stored claim back before it serves, and does not start if it cannot.
+from it), `canister_id` (the store, as a principal's text, checksum checked at load), `key_file` (the
+secp256k1 secret the node calls the store as, 32 raw bytes or 64 hex, by path: a file whatever runs the
+node puts there), `save_deadline_secs` (how long one save may take, 1 to 60, default 15) and one
+`[[claim_store.caps]]` row for each settlement table: `settlement` (the table's name, as written after
+`settlement.`), `settle_cap` (a channel holding more than this above what is landed is landed) and
+`refuse_margin` (a voucher that would leave more than `settle_cap + refuse_margin` unlanded is refused),
+both in that table's token's base units, an integer or a string of digits. A table with no row, a row
+naming no table, or two rows for one table are refused. `[claim_store]` is refused beside `[operator]`,
+`[[pay_channels]]` and `[zk_note]`, whose state a replacement on an empty disk would not have. The node
+reads every stored claim back before it serves, and does not start if it cannot, or if the store does
+not trust its key.
 
 **`[zk_note]` makes a node a zk edge** ([ADR 0080](../adr/0080-a-client-may-pay-from-a-zk-note.md)),
 and its absence leaves `scheme: "zk-note"` an unknown scheme, refused exactly as before. It names

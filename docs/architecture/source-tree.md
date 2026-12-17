@@ -71,6 +71,7 @@ connector-signer                 the only crate that touches key material
   ├─ ed25519_signer.rs           the Solana counterpart port, deliberately not folded in
   ├─ ic_caller.rs                a machine key as a claim store's IC caller: the even-y
   │                               point's principal, ECDSA over SHA-256 (ADR 0091)
+  ├─ key_file.rs                 reads every key file a config names: 32 raw bytes or 64 hex
   ├─ giftwrap.rs                 seal/open, and the derived fulfilment (ADR 0018, ADR 0019)
   ├─ claim_signature.rs          EIP-712 and Ed25519 balance-proof verification
   │                               (ADR 0024, ADR 0053)
