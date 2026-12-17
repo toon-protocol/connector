@@ -113,7 +113,7 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
 /// wire-level manual-encoding style already used throughout this crate
 /// (`WireClaim::encode`, `Frame`) rather than pulling in a new dependency
 /// for it.
-pub(crate) fn encode_line(entry: &JournalEntry) -> String {
+fn encode_line(entry: &JournalEntry) -> String {
     match entry {
         JournalEntry::OutboundClaimSigned {
             peer_id,
@@ -225,7 +225,7 @@ pub(crate) fn encode_line(entry: &JournalEntry) -> String {
     }
 }
 
-pub(crate) fn decode_line(line: &str) -> Result<JournalEntry, JournalError> {
+fn decode_line(line: &str) -> Result<JournalEntry, JournalError> {
     let fields: Vec<&str> = line.split('\t').collect();
     let corrupt = || JournalError::Corrupt(line.to_string());
     let parse_u64 = |s: &str| s.parse::<u64>().map_err(|_| corrupt());

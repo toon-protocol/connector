@@ -17,7 +17,7 @@ mod held;
 mod in_memory;
 mod port;
 
-pub use cap::CapSettler;
+pub use cap::{CapSettler, OverCeiling, SettleCap, MAX_BACKOFF_PASSES};
 pub use held::{HeldVoucher, HeldVouchers};
 
 pub use in_memory::{ChannelTerms, InMemoryBatchChain, InMemoryBatchSettlement, PayerExit};
