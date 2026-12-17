@@ -1497,7 +1497,7 @@ impl UnlandedCeiling for CapCeilings {
         let Some(settler) = self.0.get().and_then(|settlers| settlers.get(network)) else {
             return Ok(());
         };
-        let presentation = crate::batch_settlement::presentation(channel.clone());
+        let presentation = crate::batch_settlement::presentation(*channel);
         settler.admits(presentation.channel(), cumulative)
     }
 }
