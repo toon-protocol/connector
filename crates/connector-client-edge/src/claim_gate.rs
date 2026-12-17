@@ -98,7 +98,7 @@ use crate::lookup_budget::{
     LookupBudgetBound, UnresolvableLookupBudget, UnresolvableLookupBudgetPolicy,
 };
 use crate::outbound_ledger::{ClientPayoutLedger, PayoutVoucher};
-use connector_settlement::batch::VoucherSigner;
+use connector_settlement::batch::{OverCeiling, VoucherSigner};
 
 mod verification;
 pub(crate) use verification::{NotFound, Proof};
@@ -267,6 +267,33 @@ pub enum ClaimIngestRejection {
         claimed: u128,
         budget: u64,
     },
+    /// The voucher is good, and accepting it would leave `unlanded` on its
+    /// channel above what is landed, past the node's `ceiling` -- its settle
+    /// cap and margin (issue #1757, ADR 0091 decision 6). Temporary, like
+    /// [`Self::NotDurable`]: nothing is wrong with the voucher, the node is
+    /// landing the channel, and the same voucher resent once it has is
+    /// accepted.
+    UnlandedOverCeiling {
+        unlanded: u128,
+        ceiling: u128,
+    },
+}
+
+/// What a channel may hold above what is landed before the gate refuses
+/// its vouchers (issue #1757, ADR 0091 decision 6): a node whose saves can
+/// be lost bounds what it loses by landing past a cap, and by taking no
+/// voucher that would leave more than the cap and a margin unlanded while
+/// the landing is on its way. `connector-cli` answers it from each
+/// network's cap settler.
+pub trait UnlandedCeiling: Send + Sync {
+    /// `Err` when a voucher of `cumulative` on `channel`, on `network`,
+    /// would leave more unlanded than the ceiling.
+    fn admits(
+        &self,
+        network: &Network,
+        channel: &JournaledBatchChannel,
+        cumulative: u128,
+    ) -> Result<(), OverCeiling>;
 }
 
 impl ClaimIngestRejection {
@@ -365,6 +392,11 @@ impl ClaimIngestRejection {
             ClaimIngestRejection::OverBudget { claimed, budget } => format!(
                 "claim rejected: claims a cumulative {claimed}, more than its allowance's \
                  budget of {budget}"
+            ),
+            ClaimIngestRejection::UnlandedOverCeiling { unlanded, ceiling } => format!(
+                "claim rejected: it would leave {unlanded} unlanded on its channel, more than \
+                 the {ceiling} this connector holds unlanded on one channel. Nothing is wrong \
+                 with the claim: the channel is being landed, so retry"
             ),
         }
     }
@@ -465,6 +497,10 @@ pub struct ClientClaimGate {
     /// settles on no chain, and then every voucher is refused by name. See
     /// [`crate::batch_settlement`].
     voucher_channels: VoucherChannels,
+    /// The settle cap's ceiling (issue #1757), when this node keeps its
+    /// claims in a claim store. `None`, every constructor's default, holds
+    /// a channel to nothing but its collateral.
+    unlanded_ceiling: Option<Arc<dyn UnlandedCeiling>>,
     /// Every batch-settlement channel this gate has accepted a voucher on,
     /// by canonical key (ADR 0074): replayed from the journal's
     /// [`JournalEntry::BatchChannelAdmitted`] records, and added to under
@@ -557,6 +593,7 @@ impl ClientClaimGate {
             session_payees: RwLock::new(HashMap::new()),
             voucher_signers: RwLock::new(HashMap::new()),
             voucher_channels: VoucherChannels::new(SettlementNetworks::new()),
+            unlanded_ceiling: None,
             batch_channels: RwLock::new(batch_channels),
         })
     }
@@ -570,6 +607,13 @@ impl ClientClaimGate {
     /// hands it every network this node settles on.
     pub fn with_settlement_networks(mut self, networks: SettlementNetworks) -> ClientClaimGate {
         self.voucher_channels = VoucherChannels::new(networks);
+        self
+    }
+
+    /// Refuse a voucher that would leave more unlanded on its channel than
+    /// `ceiling` allows (issue #1757, ADR 0091 decision 6).
+    pub fn with_unlanded_ceiling(mut self, ceiling: Arc<dyn UnlandedCeiling>) -> ClientClaimGate {
+        self.unlanded_ceiling = Some(ceiling);
         self
     }
 
@@ -1133,6 +1177,15 @@ impl ClientClaimGate {
                 claimed: amount,
                 deposited: verified.max_cumulative,
             });
+        }
+        // Issue #1757: on a node keeping its claims in a claim store, no
+        // more unlanded than the settle cap and its margin.
+        if let Some(ceiling) = &self.unlanded_ceiling {
+            ceiling
+                .admits(claim.network(), &verified.channel, amount)
+                .map_err(|OverCeiling { unlanded, ceiling }| {
+                    ClaimIngestRejection::UnlandedOverCeiling { unlanded, ceiling }
+                })?;
         }
 
         let mut watermarks = self

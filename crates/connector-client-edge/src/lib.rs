@@ -108,7 +108,7 @@ pub use channels::{ChannelLookupFailed, ChannelResolutionError, ChannelTerminal}
 pub use claim_gate::{
     AllowanceClose, AllowanceCloseRefusal, AllowanceGrant, AllowanceRefusal, AllowanceRequest,
     ClaimIngestRejection, ClientClaimGate, InFlightForward, NotAZkEdge, SignedSuccessor, Subsidy,
-    SuccessorStatus, ZkEdge, ZkEdgeRestoreError,
+    SuccessorStatus, UnlandedCeiling, ZkEdge, ZkEdgeRestoreError,
 };
 pub use evidence_file::{EvidenceFile, EvidenceFileError, EVIDENCE_FILE};
 pub use lookup_budget::{
@@ -1200,7 +1200,9 @@ fn claim_rejection_reject(rejection: ClaimIngestRejection, charge: u64) -> Rejec
             Some(RejectReason::Undercollateralized),
             None,
         ),
-        ClaimIngestRejection::NotDurable => (RejectCode::t00_internal_error(), 0, None, None),
+        ClaimIngestRejection::NotDurable | ClaimIngestRejection::UnlandedOverCeiling { .. } => {
+            (RejectCode::t00_internal_error(), 0, None, None)
+        }
         ClaimIngestRejection::ChannelLookupFailed(_) => {
             (RejectCode::t00_internal_error(), 0, None, None)
         }

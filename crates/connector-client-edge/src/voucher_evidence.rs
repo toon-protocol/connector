@@ -57,7 +57,8 @@ fn voucher_ack(rejection: &ClaimIngestRejection) -> ClaimAckOutcome {
     match rejection {
         ClaimIngestRejection::NotDurable
         | ClaimIngestRejection::ChannelLookupFailed(_)
-        | ClaimIngestRejection::LookupBudgetExhausted { .. } => ClaimAckOutcome::NotSent,
+        | ClaimIngestRejection::LookupBudgetExhausted { .. }
+        | ClaimIngestRejection::UnlandedOverCeiling { .. } => ClaimAckOutcome::NotSent,
         ClaimIngestRejection::SignatureInvalid => {
             ClaimAckOutcome::Rejected(ClaimRejectReason::SignatureInvalid)
         }

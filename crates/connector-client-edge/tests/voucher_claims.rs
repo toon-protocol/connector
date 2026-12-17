@@ -14,13 +14,14 @@ use std::sync::Arc;
 
 use connector_client_edge::{
     journaled_batch_channels, ClaimIngestRejection, ClientClaimGate, JournaledBatchChannel,
-    UnresolvableLookupBudgetPolicy,
+    UnlandedCeiling, UnresolvableLookupBudgetPolicy,
 };
 use connector_domain::{JournalEntry, Network, Watermark, VOUCHER_WATERMARK_NONCE};
 use connector_runtime::{
     FileJournal, InMemoryJournal, InMemorySettlementNetwork, Journal, SettlementNetwork,
     SettlementNetworks,
 };
+use connector_settlement::batch::OverCeiling;
 use connector_signer::{
     derive_evm_address, evm_batch_channel_id, evm_voucher_digest, solana_voucher_message,
     BatchChannelConfig, BatchSettlementDomain,
@@ -1521,4 +1522,55 @@ fn vector_channel_config(claim_json: &str) -> BatchChannelConfig {
         withdraw_delay: config["withdrawDelay"].as_u64().expect("withdrawDelay"),
         salt: bytes("salt").try_into().expect("32 bytes"),
     }
+}
+
+// -- The settle cap's ceiling (issue #1757, ADR 0091 decision 6) --
+
+/// A ceiling counting from nothing landed: what a cap settler answers for a
+/// channel it has landed nothing on.
+struct FixedCeiling(u128);
+
+impl UnlandedCeiling for FixedCeiling {
+    fn admits(
+        &self,
+        network: &Network,
+        channel: &JournaledBatchChannel,
+        cumulative: u128,
+    ) -> Result<(), OverCeiling> {
+        assert_eq!(network, &Network::Eip155(CHAIN_ID));
+        assert_eq!(channel.channel_key(), channel_key());
+        if cumulative > self.0 {
+            return Err(OverCeiling {
+                unlanded: cumulative,
+                ceiling: self.0,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// A voucher that would leave more unlanded than the settle cap and its
+/// margin is refused, and advances nothing, however good it is: the node's
+/// landing is behind, and the payer is told to retry.
+#[tokio::test]
+async fn a_voucher_that_would_leave_more_than_the_ceiling_unlanded_is_refused() {
+    let backend = Arc::new(InMemoryNetworks::new(1_000));
+    let (gate, _journal) = gate_with(&backend);
+    let gate = gate.with_unlanded_ceiling(Arc::new(FixedCeiling(150)));
+    gate.ingest(&signed_evm_voucher(150), 0)
+        .await
+        .expect("at the ceiling");
+    let refused = gate.ingest(&signed_evm_voucher(151), 0).await.unwrap_err();
+    assert_eq!(
+        refused,
+        ClaimIngestRejection::UnlandedOverCeiling {
+            unlanded: 151,
+            ceiling: 150
+        }
+    );
+    assert!(refused.message().contains("retry"), "{}", refused.message());
+    assert_eq!(
+        gate.watermark(&channel_key()).map(|w| w.cumulative_amount),
+        Some(150)
+    );
 }
