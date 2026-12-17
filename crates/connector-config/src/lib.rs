@@ -17,6 +17,7 @@
 
 mod address;
 mod batch_settlement;
+mod claim_store;
 mod client_channel_asset;
 mod config;
 mod controller_keys;
@@ -43,6 +44,7 @@ pub use batch_settlement::{
     BATCH_SETTLEMENT_DELAY_FLOOR_SECS, DEFAULT_BATCH_SETTLEMENT_MIN_DELAY_SECS,
     EVM_BATCH_SETTLEMENT_MAX_WITHDRAW_DELAY_SECS,
 };
+pub use claim_store::{ClaimStoreConfig, ClaimStoreRefusal};
 pub use client_channel_asset::{ClientChannelAssetRefusal, ClientChannelAssets};
 pub use config::{parse_socks_proxy, Config, ConfigFileRefusal};
 pub use controller_keys::{

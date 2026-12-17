@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use crate::address::AddressRefusal;
 use crate::batch_settlement::BatchSettlementRefusal;
+use crate::claim_store::ClaimStoreRefusal;
 use crate::client_channel_asset::ClientChannelAssetRefusal;
 use crate::config::ConfigFileRefusal;
 use crate::controller_keys::ControllerKeysRefusal;
@@ -103,6 +104,10 @@ pub enum ConfigError {
     #[error(transparent)]
     ZkNote(#[from] ZkNoteRefusal),
 
+    /// A refusal of the `[claim_store]` rules, defined beside them in `claim_store.rs`.
+    #[error(transparent)]
+    ClaimStore(#[from] ClaimStoreRefusal),
+
     /// The peering-admission refusals, mapped from the domain's rule set in `cross_table.rs`.
     #[error(transparent)]
     PeeringAdmission(#[from] PeeringAdmissionRefusal),
@@ -176,5 +181,7 @@ mod tests {
             Signer(SignerRefusal::SignerKmsIdEmpty);
         a_zk_note_refusal_is_the_config_error_it_is_wrapped_in:
             ZkNote(ZkNoteRefusal::ZkNoteViaSocksProxyWithoutProxy);
+        a_claim_store_refusal_is_the_config_error_it_is_wrapped_in:
+            ClaimStore(ClaimStoreRefusal::IcUrlInvalid { value: "x".to_owned() });
     }
 }
