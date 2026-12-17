@@ -12,7 +12,7 @@ TypeScript prototype — [ADR 0017](../adr/0017-the-typescript-connector-is-a-pr
 
 ```
 connector/
-  crates/          the connector — eighteen crates producing the `connector` binary
+  crates/          the connector — twenty-five crates producing the `connector` binary
   packages/        not the connector: devnet tooling (the faucet)
   tools/           scripts: CI guards, chain helpers, the RFC vendoring script
   local/           the shipped image run against real containerised chains
@@ -20,6 +20,8 @@ connector/
   deploy/          the image and the deployment recipe
   docs/            ADRs, protocol specs, operator runbooks, vendored RFCs, deployment records
   vectors/         wire-vectors.json, the normative cross-repo contract (ADR 0021)
+  vendor/          interfaces of services the connector calls but does not build: the
+                   claim store's Candid subset (ADR 0091)
   Cargo.toml       the workspace manifest — crates/* alone (issue #1386 removed the one
                    packages/ member, packages/solana-program)
 ```
@@ -67,6 +69,8 @@ connector-domain                 pure logic: no async, no I/O, no clock, no keys
 connector-signer                 the only crate that touches key material
   ├─ signer.rs, local.rs, kms.rs the `Signer` port and its backends
   ├─ ed25519_signer.rs           the Solana counterpart port, deliberately not folded in
+  ├─ ic_caller.rs                a machine key as a claim store's IC caller: the even-y
+  │                               point's principal, ECDSA over SHA-256 (ADR 0091)
   ├─ giftwrap.rs                 seal/open, and the derived fulfilment (ADR 0018, ADR 0019)
   ├─ claim_signature.rs          EIP-712 and Ed25519 balance-proof verification
   │                               (ADR 0024, ADR 0053)
@@ -85,6 +89,11 @@ connector-signer                 the only crate that touches key material
 connector-config                 one typed TOML file and every refuse-to-start error
                                   (ADR 0009); a removed key is parsed in order to be
                                   refused by name, never silently ignored
+
+connector-claim-store-ic         the claim store as an IC canister (ADR 0091): the
+                                  `ClaimStore` port over the subset of the store's Candid
+                                  interface vendored at vendor/claim-store/, called as the
+                                  `IcCallerKey`. The only crate that speaks to a canister
 
 connector-chain-rpc              the HTTP transport every settlement table's RPC clients
                                   share (ADR 0073): the timeouts, the 403/429 retries, and
@@ -109,9 +118,11 @@ connector-settlement             the chain-agnostic settlement port + its contra
                                   terms, top up, sign a voucher, withdraw, read outbound
                                   state. Its own port.rs, a contract.rs suite per half,
                                   and in_memory.rs, a fake chain several nodes share,
-                                  each implementing both halves; and held.rs: where the
-                                  watchers read the latest voucher. The EVM backend
-                                  implements both halves; Solana's paying half is #1375
+                                  each implementing both halves; held.rs: where the
+                                  watchers read the latest voucher; and cap.rs, the
+                                  `CapSettler` that lands a channel past the settle cap
+                                  (ADR 0091). The EVM backend implements both halves;
+                                  Solana's paying half is #1375
 connector-settlement-evm         real EVM backend: the batch-settlement port over x402's
                                   x402BatchSettlement, the one contract every EVM channel
                                   lives in (ADR 0075); holds no local channel state, every
@@ -185,6 +196,9 @@ connector-runtime                the packet plane and its ports
   ├─ app_client.rs               the port to the payment-oblivious app behind a
   │                               terminated route
   ├─ claim.rs, journal.rs        ClaimBook, exposure and the durable journal (ADR 0005)
+  ├─ claim_store.rs              the claim store port, its fake and contract suite, and
+  │                               `ClaimStoreJournal`: the client edge's journal saving each
+  │                               channel's latest claim to a claim store (ADR 0091)
   ├─ route.rs, peer_route_store.rs  leased routes (memory-only, TTL) and the durable
   │                               runtime-mutable peer/route table
   ├─ peering.rs, self_description.rs  establishing a peering from a URL (ADR 0058) by

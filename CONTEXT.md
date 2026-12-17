@@ -375,6 +375,17 @@ Since #1384 a `toon-channel` claim — one with no `scheme`, or `scheme: "toon-c
 ADR 0075 retires — is refused by name at the client edge and on both peer carriages.
 _Avoid_: receipt, payment, balance proof; `toon-channel` (retired, ADR 0075)
 
+**Claim store**:
+Where a node keeps its latest **claim** on each channel beside its own journal ([ADR 0091](docs/adr/0091-a-node-may-keep-its-claims-in-a-claim-store-and-settle-past-a-cap.md)):
+a canister that keeps, for each channel, the highest claim it was sent, and shows them to anyone. A
+node on an empty disk reads them back before it serves. A claim holds no secret, so the store holds none.
+_Avoid_: backup, claim database
+
+**Settle cap**:
+The most a channel may hold above what is landed on chain before a node with a **claim store** lands
+it: what a node that dies before saving a claim can lose.
+_Avoid_: cap (alone — the per-packet cap is ADR 0049's)
+
 **Voucher**:
 A claim under x402's `batch-settlement` scheme (ADR 0074, ADR 0075) — the only kind of claim on a
 payment channel, and the only kind a peer ever sends.

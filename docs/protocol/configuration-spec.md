@@ -358,6 +358,7 @@ spell it however it likes.
 | `[[rates]]`                                                                        | array of tables                       | —        | ADR 0071, one ordered pair's rate and guards         |
 | `[rate_guards]`                                                                    | table                                 | —        | ADR 0071, this node's dealing policy                 |
 | `[zk_note]`                                                                        | table                                 | —        | ADR 0080, makes this node a zk edge                  |
+| `[claim_store]`                                                                    | table                                 | —        | ADR 0091, keeps claims in a claim store              |
 | `state_dir`                                                                        | path                                  | CF-39    | where durable state lives                            |
 
 **How the file is read.** Every table in it is `deny_unknown_fields`, so an unrecognised key — a typo,
@@ -589,6 +590,14 @@ Declaring tokens alone produces no rate and needs none, which is what a same-ass
 declares.
 Nothing here is an environment variable and nothing is mutable: the file declares the _source_, and
 what a refresh changes is an observation.
+
+**`[claim_store]` keeps a node's claims in a claim store** ([ADR 0091](../adr/0091-a-node-may-keep-its-claims-in-a-claim-store-and-settle-past-a-cap.md)),
+a canister that keeps each channel's highest claim; absent, claims are only in the client-edge journal.
+It names `ic_url` (the IC network's API endpoint, http or https; a loopback one's root key is fetched
+from it), `canister_id` (the store, as a principal's text), `key_file` (the secp256k1 secret the node
+calls the store as, 32 raw bytes or 64 hex, by path: a file whatever runs the node puts there) and
+`settle_cap` (base units: a channel holding more than this above what is landed is landed). The node
+reads every stored claim back before it serves, and does not start if it cannot.
 
 **`[zk_note]` makes a node a zk edge** ([ADR 0080](../adr/0080-a-client-may-pay-from-a-zk-note.md)),
 and its absence leaves `scheme: "zk-note"` an unknown scheme, refused exactly as before. It names
