@@ -690,7 +690,7 @@ key_file = "{key_file}"
 /// `config` connected and assembled over `networks`, with an empty disk --
 /// an in-memory client-edge journal, gone with the node -- whose claims are
 /// saved to `store`, and a channel landed once it holds more than `cap`
-/// above what is landed.
+/// above what is landed (its vouchers refused at twice the cap).
 async fn assemble_on_an_empty_disk(
     config: &Config,
     networks: SettlementNetworks,
@@ -710,7 +710,13 @@ async fn assemble_on_an_empty_disk(
     parts.journals.client_edge = Arc::clone(&journal) as Arc<dyn Journal>;
     parts.claim_store = Some(connector_cli::ClaimStoreParts {
         journal,
-        settle_cap: cap,
+        settle_caps: std::collections::HashMap::from([(
+            Network::Eip155(BASE_SEPOLIA),
+            connector_settlement::batch::SettleCap {
+                cap,
+                refuse_margin: cap,
+            },
+        )]),
     });
     connector_cli::assemble(parts).await.expect("assemble")
 }
@@ -813,8 +819,8 @@ async fn a_connector_on_an_empty_disk_settles_what_a_dead_one_was_paid() {
 async fn a_node_does_not_start_without_its_claim_store() {
     let mut signer_key = tempfile::NamedTempFile::new().expect("signer key");
     signer_key.write_all(&[0x07; 32]).expect("write");
-    let mut agent_key = tempfile::NamedTempFile::new().expect("agent key");
-    agent_key.write_all(&[0x09; 32]).expect("write");
+    let mut store_key = tempfile::NamedTempFile::new().expect("claim store key");
+    store_key.write_all(&[0x09; 32]).expect("write");
     let empty_key = tempfile::NamedTempFile::new().expect("empty key");
     // Nothing listens on port 1: the store cannot be reached.
     let config = |key: &std::path::Path| {
@@ -829,14 +835,13 @@ key_file = "{signer_key}"
 ic_url = "http://127.0.0.1:1"
 canister_id = "rrkah-fqaaa-aaaaa-aaaaq-cai"
 key_file = "{key}"
-settle_cap = 1000
 "#,
             signer_key = signer_key.path().display(),
             key = key.display(),
         ))
     };
 
-    let Err(error) = connector_cli::connect(&config(agent_key.path())).await else {
+    let Err(error) = connector_cli::connect(&config(store_key.path())).await else {
         panic!("a node started without reading its claims back");
     };
     assert!(

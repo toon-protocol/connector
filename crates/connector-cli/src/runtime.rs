@@ -19,7 +19,8 @@ use connector_chain_rpc::{Circuit, RpcTransport};
 use connector_claim_store_ic::IcClaimStore;
 use connector_client_edge::zk_note::{SlotClock, ZkNoteVault};
 use connector_client_edge::{
-    ClientClaimGate, ClientPayoutLedger, PeerCarriages, Subsidy, UnresolvableLookupBudgetPolicy,
+    ClientClaimGate, ClientPayoutLedger, JournaledBatchChannel, PeerCarriages, Subsidy,
+    UnlandedCeiling, UnresolvableLookupBudgetPolicy,
 };
 use connector_config::{
     ClaimStoreConfig, Config, EvmSettlementConfig, PeerCarriage, SecretLocation, SettlementChain,
@@ -28,18 +29,21 @@ use connector_config::{
 use connector_domain::Network;
 use connector_rate_source_evm::UniswapV3RateSource;
 use connector_runtime::{
-    AppClient, BatchChannels, BoundedHttpSelfDescription, ClaimStoreJournal, ConfigPayChannel,
-    ConfigPeerChannel, ConfigPeering, ConfigPeeringError, Connector, DeclaredRates, FileJournal,
-    HttpAppClient, InMemoryJournal, Journal, JournalError, OutboundChannels, OutboundRestoreError,
-    PeerRegistrar, PeerRoute, PeerRouteStore, PeerRouteStoreError, PeerTransport, PeeringWiring,
-    QuotePathUnusable, RatePoller, RateSources, RuntimePeers, SelfDescriptionSource,
-    SettlementNetwork, SettlementNetworks, SharedRateTable, SystemClock,
+    AppClient, BatchChannels, BoundedHttpSelfDescription, ClaimStoreError, ClaimStoreJournal,
+    ConfigPayChannel, ConfigPeerChannel, ConfigPeering, ConfigPeeringError, Connector,
+    DeclaredRates, FileJournal, HttpAppClient, InMemoryJournal, Journal, JournalError,
+    OutboundChannels, OutboundRestoreError, PeerRegistrar, PeerRoute, PeerRouteStore,
+    PeerRouteStoreError, PeerTransport, PeeringWiring, QuotePathUnusable, RatePoller, RateSources,
+    RuntimePeers, SaveRefusal, SelfDescriptionSource, SettlementNetwork, SettlementNetworks,
+    SharedRateTable, SystemClock,
 };
-use connector_settlement::batch::{BatchSettlementError, CapSettler};
+use connector_settlement::batch::{BatchSettlementError, CapSettler, OverCeiling, SettleCap};
 use connector_settlement_evm::{DepositRoute, EvmBatchSettlementBackend};
 use connector_settlement_solana::batch::SolanaBatchSettlement;
 use connector_settlement_xrpl::XrplBatchSettlement;
-use connector_signer::{IcCallerKey, LocalSigner, Signer, SignerError, XrplSigner};
+use connector_signer::{
+    read_secret_key_file, IcCallerKey, KeyFileError, LocalSigner, Signer, SignerError, XrplSigner,
+};
 
 use crate::batch_settlement::{
     restore_journaled_channels, ClaimGateVouchers, GateChannelNetworks, NetworkVouchers,
@@ -286,6 +290,10 @@ pub enum RuntimeError {
     /// `[claim_store] key_file` could not be read, or holds no secp256k1
     /// secret: neither 32 raw bytes nor 64 hex characters of a valid key.
     ClaimStoreKey { path: PathBuf, reason: String },
+    /// The claim store answered that it does not take writes from this
+    /// node's key (issue #1757): every save would be refused, so the node
+    /// does not start. `principal` is the caller to give the store.
+    ClaimStoreKeyNotTrusted { principal: String },
     /// The claim store could not be reached, or did not answer for the
     /// claims it holds (issue #1757). A node whose claims live there must
     /// not serve from an empty replay.
@@ -342,6 +350,12 @@ impl fmt::Display for RuntimeError {
                 f,
                 "[claim_store] key_file at {} is unusable: {reason}",
                 path.display()
+            ),
+            RuntimeError::ClaimStoreKeyNotTrusted { principal } => write!(
+                f,
+                "[claim_store]: the claim store does not take writes from this node's key, \
+                 whose caller principal is {principal}: give the store that principal, or \
+                 point key_file at a key it trusts"
             ),
             RuntimeError::ClaimStoreUnreadable { reason } => write!(
                 f,
@@ -557,29 +571,6 @@ impl From<SignerError> for RuntimeError {
     }
 }
 
-/// Decode a signer key file's raw bytes into a 32-byte secret key: either
-/// exactly 32 raw bytes, or 64 hex characters (surrounding whitespace
-/// ignored) encoding 32 bytes. Both are legitimate ways to hand-author or
-/// generate a key file, so both are accepted.
-fn decode_secret_key(bytes: &[u8]) -> Option<[u8; 32]> {
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        let trimmed = text.trim();
-        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let mut out = [0u8; 32];
-            for (i, byte) in out.iter_mut().enumerate() {
-                *byte = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16).ok()?;
-            }
-            return Some(out);
-        }
-    }
-    if bytes.len() == 32 {
-        let mut out = [0u8; 32];
-        out.copy_from_slice(bytes);
-        return Some(out);
-    }
-    None
-}
-
 /// The raw 32-byte identity secret `[signer]` points at.
 ///
 /// Exposed to the crate (issue #784) because a kind:10032 announce is signed
@@ -590,15 +581,15 @@ fn decode_secret_key(bytes: &[u8]) -> Option<[u8; 32]> {
 /// already had to read it.
 pub(crate) fn read_signer_secret(location: &SecretLocation) -> Result<[u8; 32], RuntimeError> {
     match location {
-        SecretLocation::File(path) => {
-            let bytes =
-                std::fs::read(path).map_err(|source| RuntimeError::SignerKeyFileUnreadable {
-                    path: path.clone(),
-                    source,
-                })?;
-            decode_secret_key(&bytes)
-                .ok_or_else(|| RuntimeError::InvalidSignerKeyMaterial { path: path.clone() })
-        }
+        SecretLocation::File(path) => read_secret_key_file(path).map_err(|error| match error {
+            KeyFileError::Unreadable(source) => RuntimeError::SignerKeyFileUnreadable {
+                path: path.clone(),
+                source,
+            },
+            KeyFileError::NotASecret | KeyFileError::NotAKey => {
+                RuntimeError::InvalidSignerKeyMaterial { path: path.clone() }
+            }
+        }),
         SecretLocation::Kms { .. } => Err(RuntimeError::UnsupportedSignerLocation),
     }
 }
@@ -626,16 +617,15 @@ pub(crate) fn read_settlement_key_bytes(
     location: &SecretLocation,
 ) -> Result<[u8; 32], RuntimeError> {
     match location {
-        SecretLocation::File(path) => {
-            let bytes = std::fs::read(path).map_err(|source| {
-                RuntimeError::SettlementKeyFileUnreadable {
-                    path: path.clone(),
-                    source,
-                }
-            })?;
-            decode_secret_key(&bytes)
-                .ok_or_else(|| RuntimeError::InvalidSettlementKeyMaterial { path: path.clone() })
-        }
+        SecretLocation::File(path) => read_secret_key_file(path).map_err(|error| match error {
+            KeyFileError::Unreadable(source) => RuntimeError::SettlementKeyFileUnreadable {
+                path: path.clone(),
+                source,
+            },
+            KeyFileError::NotASecret | KeyFileError::NotAKey => {
+                RuntimeError::InvalidSettlementKeyMaterial { path: path.clone() }
+            }
+        }),
         SecretLocation::Kms { .. } => Err(RuntimeError::UnsupportedSettlementKeyLocation),
     }
 }
@@ -1228,11 +1218,13 @@ pub struct Parts {
 }
 
 /// A node's claim store (issue #1757, ADR 0091): the journal that saves the
-/// client edge's claims to it, and the most a channel may hold above what is
-/// landed before the node lands it.
+/// client edge's claims to it, and each network's settle cap -- the most a
+/// channel may hold above what is landed before the node lands it, in that
+/// network's token, and the margin past it at which its vouchers are
+/// refused.
 pub struct ClaimStoreParts {
     pub journal: Arc<ClaimStoreJournal>,
-    pub settle_cap: u128,
+    pub settle_caps: HashMap<Network, SettleCap>,
 }
 
 /// How often a claim the store did not take is tried again. A save is also
@@ -1338,6 +1330,9 @@ pub async fn connect(config: &Config) -> Result<Parts, RuntimeError> {
     // ADR 0086 decision 4: every EVM table's chain id, read before any is
     // bound, so two tables on one chain are refused as that.
     let reported = evm_reported_chain_ids(config, &transports).await?;
+    // Each table's name and the network it turned out to be on: a Solana
+    // table's network is its cluster's, known only now.
+    let mut table_networks: Vec<(String, Network)> = Vec::new();
     for settlement in config.settlements() {
         let transport = transports.for_settlement(settlement)?;
         let handle: Arc<dyn SettlementNetwork> = match settlement {
@@ -1364,6 +1359,7 @@ pub async fn connect(config: &Config) -> Result<Parts, RuntimeError> {
                 xrpl,
             )),
         };
+        table_networks.push((settlement.table_name(), handle.network().clone()));
         settlement_networks
             .insert(handle)
             .map_err(RuntimeError::NetworkSettledTwice)?;
@@ -1399,7 +1395,9 @@ pub async fn connect(config: &Config) -> Result<Parts, RuntimeError> {
     let mut journals = journals;
     let claim_store = match config.claim_store() {
         Some(table) => {
-            let parts = connect_claim_store(table, Arc::clone(&journals.client_edge)).await?;
+            let parts =
+                connect_claim_store(table, &table_networks, Arc::clone(&journals.client_edge))
+                    .await?;
             journals.client_edge = Arc::clone(&parts.journal) as Arc<dyn Journal>;
             Some(parts)
         }
@@ -1423,60 +1421,116 @@ pub async fn connect(config: &Config) -> Result<Parts, RuntimeError> {
 
 /// The claim store `table` names, called as its key, and the client edge's
 /// journal wrapped to save to it -- every claim the store holds read back
-/// first (issue #1757, ADR 0091).
+/// first, and the key checked against the store (issue #1757, ADR 0091).
+/// `table_networks` is each settlement table's network, which its cap is
+/// filed under.
 async fn connect_claim_store(
     table: &ClaimStoreConfig,
+    table_networks: &[(String, Network)],
     client_edge: Arc<dyn Journal>,
 ) -> Result<ClaimStoreParts, RuntimeError> {
-    let path = table.key_file().clone();
-    let unusable = |reason: String| RuntimeError::ClaimStoreKey {
-        path: path.clone(),
-        reason,
-    };
-    let bytes = std::fs::read(&path).map_err(|error| unusable(error.to_string()))?;
-    let secret = decode_secret_key(&bytes).ok_or_else(|| {
-        unusable("it holds neither 32 raw bytes nor 64 hex characters".to_string())
+    let key = IcCallerKey::from_key_file(table.key_file()).map_err(|error| {
+        RuntimeError::ClaimStoreKey {
+            path: table.key_file().clone(),
+            reason: error.to_string(),
+        }
     })?;
-    let key = IcCallerKey::from_secret_bytes(secret)
-        .map_err(|_| unusable("it is no secp256k1 secret key".to_string()))?;
+    let principal = connector_claim_store_ic::caller_principal(&key).to_text();
     tracing::info!(
-        canister = table.canister_id(),
-        caller = %connector_claim_store_ic::caller_principal(&key),
+        canister = %table.canister_id(),
+        caller = %principal,
         "saving claims to the claim store"
     );
     let unreadable = |reason: String| RuntimeError::ClaimStoreUnreadable { reason };
-    let store = IcClaimStore::connect(table.ic_url(), table.canister_id(), key)
-        .await
-        .map_err(|error| unreadable(error.to_string()))?;
+    let store = IcClaimStore::connect(
+        table.ic_url(),
+        table.canister_id(),
+        key,
+        table.save_deadline(),
+    )
+    .await
+    .map_err(|error| unreadable(error.to_string()))?;
     let journal = ClaimStoreJournal::open(client_edge, Arc::new(store))
         .await
-        .map_err(|error| unreadable(error.to_string()))?;
+        .map_err(|error| match error {
+            ClaimStoreError::Refused(SaveRefusal::NotTrusted) => {
+                RuntimeError::ClaimStoreKeyNotTrusted {
+                    principal: principal.clone(),
+                }
+            }
+            error => unreadable(error.to_string()),
+        })?;
+    // Config load checked every table has exactly one cap.
+    let settle_caps = table_networks
+        .iter()
+        .filter_map(|(name, network)| {
+            let cap = table.cap_for(name)?;
+            Some((
+                network.clone(),
+                SettleCap {
+                    cap: cap.settle_cap(),
+                    refuse_margin: cap.refuse_margin(),
+                },
+            ))
+        })
+        .collect();
     Ok(ClaimStoreParts {
         journal: Arc::new(journal),
-        settle_cap: u128::from(table.settle_cap()),
+        settle_caps,
     })
 }
 
+/// Each network's cap settler, as the claim gate asks whether a voucher
+/// stays under the cap and its margin (issue #1757). Filled once the
+/// settlers exist, which is after the gate: they read the vouchers it holds.
+/// A network with no settler holds a channel to no ceiling.
+#[derive(Default)]
+struct CapCeilings(std::sync::OnceLock<HashMap<Network, Arc<CapSettler>>>);
+
+impl UnlandedCeiling for CapCeilings {
+    fn admits(
+        &self,
+        network: &Network,
+        channel: &JournaledBatchChannel,
+        cumulative: u128,
+    ) -> Result<(), OverCeiling> {
+        let Some(settler) = self.0.get().and_then(|settlers| settlers.get(network)) else {
+            return Ok(());
+        };
+        let presentation = crate::batch_settlement::presentation(channel.clone());
+        settler.admits(presentation.channel(), cumulative)
+    }
+}
+
 /// Keep `claim_store`'s writer running, and land each network's channels
-/// once one holds more than the cap above what is landed (issue #1757).
-/// Spawned for the life of the process.
+/// once one holds more than its cap above what is landed (issue #1757),
+/// filling `ceilings` with the settlers so the gate refuses past each cap's
+/// margin. Spawned for the life of the process.
 fn spawn_claim_store(
     claim_store: &ClaimStoreParts,
     settlement_networks: &SettlementNetworks,
     gate: &Arc<ClientClaimGate>,
+    ceilings: &CapCeilings,
 ) {
+    // The handle is the writer's supervisor, which restarts it should it
+    // panic and ends only with the runtime: there is nothing to await.
     claim_store.journal.spawn_writer(CLAIM_STORE_RETRY_INTERVAL);
     let networks = settlement_networks.networks();
+    let mut settlers = HashMap::new();
     for network in settlement_networks.iter() {
-        let settler = CapSettler::new(
+        let Some(cap) = claim_store.settle_caps.get(network.network()) else {
+            continue;
+        };
+        let settler = Arc::new(CapSettler::new(
             network.receiver(),
             Arc::new(NetworkVouchers {
                 held: ClaimGateVouchers(Arc::clone(gate)),
                 network: network.network().clone(),
                 networks: networks.clone(),
             }),
-            claim_store.settle_cap,
-        );
+            *cap,
+        ));
+        settlers.insert(network.network().clone(), Arc::clone(&settler));
         let caip2 = network.network().to_string();
         tokio::spawn(async move {
             loop {
@@ -1499,6 +1553,9 @@ fn spawn_claim_store(
                 tokio::time::sleep(CAP_SETTLE_INTERVAL).await;
             }
         });
+    }
+    if ceilings.0.set(settlers).is_err() {
+        tracing::error!("the settle caps' ceilings were set twice; the first stand");
     }
 }
 
@@ -1652,7 +1709,16 @@ pub async fn assemble(parts: Parts) -> Result<Runtime, RuntimeError> {
     )?;
     // Vouchers are accepted on exactly the networks whose settlement table is
     // written, and refused by name on the rest.
-    let claim_gate = Arc::new(claim_gate.with_settlement_networks(settlement_networks.clone()));
+    let claim_gate = claim_gate.with_settlement_networks(settlement_networks.clone());
+    // Issue #1757: a claim store node refuses a voucher past a channel's
+    // settle cap and margin; the settlers that answer are started below.
+    let ceilings = Arc::new(CapCeilings::default());
+    let claim_gate = Arc::new(match &claim_store {
+        Some(_) => {
+            claim_gate.with_unlanded_ceiling(Arc::clone(&ceilings) as Arc<dyn UnlandedCeiling>)
+        }
+        None => claim_gate,
+    });
 
     let connector = build_connector(
         &config,
@@ -1667,7 +1733,7 @@ pub async fn assemble(parts: Parts) -> Result<Runtime, RuntimeError> {
 
     spawn_batch_settlement_watchers(&settlement_networks, &claim_gate);
     if let Some(claim_store) = &claim_store {
-        spawn_claim_store(claim_store, &settlement_networks, &claim_gate);
+        spawn_claim_store(claim_store, &settlement_networks, &claim_gate, &ceilings);
     }
     // ADR 0080 decision 4: a zk edge closes the allowances that expire, for
     // as long as it runs.

@@ -26,9 +26,8 @@ use serde_bytes::ByteBuf;
 use thiserror::Error;
 use url::Url;
 
-/// How long a save may take before it is reported unanswered and retried.
-const CALL_DEADLINE: Duration = Duration::from_secs(60);
-/// How long a read may take: a query is answered by one node.
+/// How long a read may take: a query is answered by one node. A save's
+/// deadline is the node's `[claim_store] save_deadline_secs`.
 const QUERY_DEADLINE: Duration = Duration::from_secs(20);
 
 /// `Claim` in `claim-store.did`: what the connector saves.
@@ -125,8 +124,6 @@ impl Identity for CallerIdentity {
 /// Why the claim store could not be reached at boot.
 #[derive(Debug, Error)]
 pub enum ConnectError {
-    #[error("claim store canister id '{0}' is not a principal")]
-    CanisterId(String),
     #[error("the IC network at '{url}' could not be reached: {reason}")]
     Unreachable { url: String, reason: String },
 }
@@ -135,6 +132,7 @@ pub enum ConnectError {
 pub struct IcClaimStore {
     agent: Agent,
     canister: Principal,
+    save_deadline: Duration,
 }
 
 impl std::fmt::Debug for IcClaimStore {
@@ -146,16 +144,16 @@ impl std::fmt::Debug for IcClaimStore {
 }
 
 impl IcClaimStore {
-    /// An agent for `canister` on the IC network at `url`, calling as `key`.
-    /// A loopback network's root key is fetched from it; any other network's
-    /// is mainnet's, which the agent carries.
+    /// An agent for `canister` on the IC network at `url`, calling as `key`,
+    /// giving up on a save after `save_deadline` (it is retried). A loopback
+    /// network's root key is fetched from it; any other network's is
+    /// mainnet's, which the agent carries.
     pub async fn connect(
         url: &Url,
-        canister: &str,
+        canister: Principal,
         key: IcCallerKey,
+        save_deadline: Duration,
     ) -> Result<IcClaimStore, ConnectError> {
-        let canister = Principal::from_text(canister)
-            .map_err(|_| ConnectError::CanisterId(canister.to_string()))?;
         let unreachable = |reason: String| ConnectError::Unreachable {
             url: url.to_string(),
             reason,
@@ -163,7 +161,7 @@ impl IcClaimStore {
         let agent = Agent::builder()
             .with_url(url.as_str())
             .with_identity(CallerIdentity(key))
-            .with_max_polling_time(CALL_DEADLINE)
+            .with_max_polling_time(save_deadline)
             .build()
             .map_err(|error| unreachable(error.to_string()))?;
         if is_loopback(url) {
@@ -172,7 +170,11 @@ impl IcClaimStore {
                 .map_err(|_| unreachable("no answer".to_string()))?
                 .map_err(|error| unreachable(error.to_string()))?;
         }
-        Ok(IcClaimStore { agent, canister })
+        Ok(IcClaimStore {
+            agent,
+            canister,
+            save_deadline,
+        })
     }
 }
 
@@ -198,7 +200,7 @@ impl ClaimStore for IcClaimStore {
             .update(&self.canister, "save_claim")
             .with_arg(arg)
             .call_and_wait();
-        let reply = tokio::time::timeout(CALL_DEADLINE, call)
+        let reply = tokio::time::timeout(self.save_deadline, call)
             .await
             .map_err(|_| unanswered("no answer in time"))?
             .map_err(unanswered)?;
