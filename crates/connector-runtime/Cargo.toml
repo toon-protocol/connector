@@ -32,6 +32,9 @@ async-trait = "0.1"
 # the same one `connector_client_edge`'s gate decodes them from.
 base64 = "0.22"
 bs58 = "0.5"
+# The claim store journal saves a pass's claims concurrently, a bounded
+# number at a time (issue #1757).
+futures-util = "0.3"
 chrono = { version = "0.4", features = ["serde"] }
 percent-encoding = "2"
 prometheus = "0.13"
@@ -67,7 +70,6 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
 # 0058): a redirect, a status, and a body that never ends are properties of
 # an exchange, not values a fake can hand back.
 axum = "0.6"
-futures-util = "0.3"
 hyper = { version = "0.14", features = ["server", "http1", "tcp", "runtime", "stream"] }
 tempfile = "3"
 proptest = "1"

@@ -1,0 +1,29 @@
+[package]
+name = "connector-claim-store-ic"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+# The claim store reached as a canister on the Internet Computer (issue #1757,
+# ADR 0091): the claim store port's real implementation, over the subset of the
+# store's Candid interface vendored at vendor/claim-store/. The only crate that
+# speaks to a canister; the port and its fake are connector-runtime's.
+
+[dependencies]
+connector-runtime = { path = "../connector-runtime" }
+connector-signer = { path = "../connector-signer" }
+async-trait = "0.1"
+candid = "0.10"
+ic-agent = "0.49.3"
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+thiserror = "2"
+tokio = { version = "1", features = ["time"] }
+url = "2"
+
+[dev-dependencies]
+# Parses the vendored .did, so the tests hold this crate's types to the file
+# rather than to a copy of it.
+candid_parser = "0.2"
+k256 = { version = "0.13", features = ["ecdsa"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

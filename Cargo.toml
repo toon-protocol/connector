@@ -12,6 +12,7 @@ members = [
     "crates/connector-btp",
     "crates/connector-domain",
     "crates/connector-runtime",
+    "crates/connector-claim-store-ic",
     "crates/connector-chain-rpc",
     "crates/connector-proxied-client",
     "crates/connector-settlement",

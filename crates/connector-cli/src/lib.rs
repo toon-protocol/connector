@@ -46,8 +46,8 @@ use url::Url;
 // (issue #1293) is a crate of its own. A map rather than a source, because
 // decision 3 puts a token's pools on that token's own chain (issue #1302).
 pub use runtime::{
-    assemble, build, connect, router, spawn_rate_pollers, Carriages, Journals, Parts, Runtime,
-    RuntimeError, StoredPeerRoutes, ZkEdgeBoot, ZkEdgeParts,
+    assemble, build, connect, router, spawn_rate_pollers, Carriages, ClaimStoreParts, Journals,
+    Parts, Runtime, RuntimeError, StoredPeerRoutes, ZkEdgeBoot, ZkEdgeParts,
 };
 
 // Typed `connector send` (issue #1703): the verb's own entry point, so a caller

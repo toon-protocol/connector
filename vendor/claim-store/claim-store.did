@@ -1,0 +1,43 @@
+// The claim store's interface, as the connector calls it: the subset of the store
+// canister's service that saves and reads a connector's claims. A Candid client may call
+// a subset of a service. See SOURCE.md.
+
+// A connector's claim on one payment channel, as it saves it: the channel's id (1 to 256
+// bytes), the claim's cumulative amount, and the claim as the connector writes it, at most
+// 4,096 bytes. It holds no secret: its payer signed it and only its payee redeems it.
+type Claim = record {
+  channel : text;
+  cumulative : nat;
+  claim : blob;
+};
+
+// A claim as the store keeps it: when it was saved and the machine whose key saved it.
+type SavedClaim = record {
+  channel : text;
+  cumulative : nat;
+  claim : blob;
+  saved_at : nat64;
+  vm : nat64;
+};
+
+// Why `save_claim` kept nothing.
+type ClaimRefusal = variant {
+  // The caller is not a key the store takes claims from.
+  NotTrusted;
+  // The claim kept for the channel has this cumulative amount, at least the one sent.
+  NotHigher : record { held : nat };
+  // The channel's id is empty or over 256 bytes, or the claim over 4,096.
+  TooLarge;
+  // 1,024 channels are kept already.
+  TooMany;
+};
+
+service : {
+  // Keeps a connector's latest claim on a payment channel. Only a key the store trusts may
+  // call it; a claim replaces the one kept for its channel only with a higher cumulative
+  // amount.
+  save_claim : (Claim) -> (variant { Ok; Err : ClaimRefusal });
+  // Every claim kept, one a channel, in the order of the channels' ids. Anyone may read
+  // them: a connector on a fresh machine settles from them.
+  claims : () -> (vec SavedClaim) query;
+}

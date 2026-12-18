@@ -161,7 +161,7 @@ fn held_voucher(channel: JournaledBatchChannel, amount: u128, signature: Vec<u8>
 }
 
 /// A journaled channel as it is presented to the port.
-fn presentation(channel: JournaledBatchChannel) -> ChannelPresentation {
+pub(crate) fn presentation(channel: JournaledBatchChannel) -> ChannelPresentation {
     match channel {
         JournaledBatchChannel::Evm { channel_id, config } => ChannelPresentation::Evm {
             channel: evm_channel(&channel_id),

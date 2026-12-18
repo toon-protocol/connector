@@ -12,10 +12,12 @@
 //! The chain implementations are modules of `connector-settlement-evm` and
 //! `connector-settlement-solana`, held to the same suites.
 
+mod cap;
 mod held;
 mod in_memory;
 mod port;
 
+pub use cap::{CapSettler, OverCeiling, SettleCap, MAX_BACKOFF_PASSES};
 pub use held::{HeldVoucher, HeldVouchers};
 
 pub use in_memory::{ChannelTerms, InMemoryBatchChain, InMemoryBatchSettlement, PayerExit};

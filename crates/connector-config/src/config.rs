@@ -26,6 +26,9 @@ use crate::peering_asset::{resolve_peering_assets, PeeringAssets};
 use crate::route::{resolve_routes, PeerRouteConfig, RawChild, RawRoute, StaticRoute};
 use crate::secret::{RawSignerConfig, SecretLocation};
 
+use crate::claim_store::{
+    resolve_claim_store, ClaimStoreConfig, ClaimStoreNeighbours, RawClaimStoreTable,
+};
 use crate::settlement::{
     check_settlement_rpc_routes, resolve_settlement, RawSettlementSection, SettlementConfig,
     SettlementTables,
@@ -264,6 +267,11 @@ struct RawConfig {
     /// is an unknown scheme, exactly as it always was.
     #[serde(default)]
     zk_note: Option<RawZkNoteTable>,
+    /// `[claim_store]`: the opt-in table that saves this node's claims to a
+    /// claim store canister and lands a channel past a cap (issue #1757,
+    /// ADR 0091). Absent, claims are only in the journal, as before.
+    #[serde(default)]
+    claim_store: Option<RawClaimStoreTable>,
 }
 
 /// The client edge's own defaults for the unresolvable-lookup shaper
@@ -323,6 +331,7 @@ pub struct Config {
     peering_assets: PeeringAssets,
     client_channel_assets: ClientChannelAssets,
     zk_note: Option<ZkNoteConfig>,
+    claim_store: Option<ClaimStoreConfig>,
 }
 
 /// The refusals of reading the file itself, raised by the config-loading function: removed
@@ -631,6 +640,20 @@ impl Config {
             .zk_note
             .map(|table| resolve_zk_note(table, socks_proxy.as_ref()))
             .transpose()?;
+        let claim_store = raw
+            .claim_store
+            .map(|table| {
+                resolve_claim_store(
+                    table,
+                    &ClaimStoreNeighbours {
+                        settlements: &settlements,
+                        operator: operator.is_some(),
+                        pay_channels: !pay_channels.is_empty(),
+                        zk_note: zk_note.is_some(),
+                    },
+                )
+            })
+            .transpose()?;
         let denomination = resolve_denomination(
             raw.tokens,
             raw.rates,
@@ -820,7 +843,14 @@ impl Config {
             peering_assets,
             client_channel_assets,
             zk_note,
+            claim_store,
         })
+    }
+
+    /// The `[claim_store]` table, when this node saves its claims to a claim
+    /// store (issue #1757, ADR 0091).
+    pub fn claim_store(&self) -> Option<&ClaimStoreConfig> {
+        self.claim_store.as_ref()
     }
 
     /// The `[zk_note]` table, when this node is a zk edge (ADR 0080).
